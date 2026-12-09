@@ -1,0 +1,9 @@
+apiVersion: v2
+name: log0
+description: Single-node, NVMe-first, log-shaped data search engine
+type: application
+version: 1.0.0
+appVersion: "1.0.0"
+home: https://github.com/fabriziosalmi/log0
+sources:
+  - https://github.com/fabriziosalmi/log0

@@ -1,0 +1,186 @@
+# log0
+
+**Fast, tiny, zero-config log search in a single ~2 MB binary.**
+
+`log0` stores and searches hundreds of millions of log lines on one machine without a cluster, without schemas, and without gigabytes of RAM. It compresses 42 GB of raw JSON logs down to **3.5 GB on disk**, ingests over **600,000 lines per second**, and answers searches in **milliseconds** while staying under **500 MB of memory**.
+
+It drops straight into your existing tools: **Grafana**, **Vector**, **Fluent Bit**, **OpenTelemetry**, **Caddy**, **Nginx**, **Syslog**, **S3 / Garage**, and **AI agents via MCP**.
+
+![log0 Benchmark Comparison](bench/log0-benchmark-linkedin.svg)
+
+---
+
+## Why log0?
+
+Most teams end up stuck between two bad choices for logs:
+
+1. **Heavy search clusters** (Elasticsearch, OpenSearch) that eat gigabytes of RAM, need schema tuning, and turn small servers into full-time maintenance work.
+2. **Raw files and `grep` / `ripgrep`** that are simple to store, but painfully slow when you need to search 40 GB of compressed `.zst` logs during an outage.
+
+`log0` is built to give you the simplicity of local files with the speed of a dedicated search engine:
+
+- **One binary, zero dependencies**: copy `log0` onto a Linux or macOS machine and run it. No JVM, no ZooKeeper, no coordinator nodes.
+- **No schema setup**: send JSON, Nginx/Apache/Caddy access logs, Syslog, or plain text. `log0` detects formats and field types automatically, even when your log schema changes over time.
+- **Keep your existing stack**: run `log0` alongside your current logging setup (shadow shipping, incident-response archive search, or directly under Grafana).
+- **Scale when you actually need to**: fan out queries across multiple independent `log0` nodes with `--peers`, or offload old data to S3 / Garage with `log0 archive` while keeping fast local indexes.
+
+---
+
+## Try It in 60 Seconds
+
+### Option 1: Full UI with Grafana (1 command)
+
+```bash
+cd examples/grafana-stack
+docker compose up -d --build
+```
+
+Open `http://127.0.0.1:3000`. Grafana comes pre-configured with `log0` as a Loki datasource and a live log dashboard. See [examples/grafana-stack/README.md](examples/grafana-stack/README.md) for sample `curl` commands.
+
+### Option 2: Search Existing Log Files (faster than `zgrep` / `ripgrep`)
+
+```bash
+# 1. Index a raw or compressed log file once (~600k lines/sec)
+log0 ingest --db ./ir-db /var/log/caddy/access.log.zst
+
+# 2. Search in milliseconds (50x - 1000x faster than rg / rg -z)
+log0 query --db ./ir-db 'msg~"upstream timed out" | count' --explain
+log0 query --db ./ir-db 'status>=500 | topk 20 client_ip' --explain
+log0 query --db ./ir-db 'severity=error | histogram 5m'
+```
+
+### Option 3: Live Server (HTTP, Grafana, Elastic `/_bulk`, OTLP, Syslog)
+
+```bash
+log0 serve --db ./my-logs --listen 127.0.0.1:9420 --syslog-udp 127.0.0.1:5514
+```
+
+Send logs via any standard protocol (all HTTP endpoints support transparent `gzip` and `zstd` compression):
+
+| Protocol | Endpoint | Works With |
+| :--- | :--- | :--- |
+| NDJSON / CLF / Plain text | `POST /insert/ndjson` | `curl`, Vector, Fluent Bit |
+| Elasticsearch / OpenSearch Bulk | `POST /_bulk` | Filebeat, Logstash, Vector |
+| Grafana Loki Push & Query | `POST /loki/api/v1/push`, `GET /loki/api/v1/query_range` | Grafana, Promtail, Alloy |
+| OpenTelemetry Logs | `POST /v1/logs` (OTLP/HTTP JSON) | OTel Collector |
+| Syslog | UDP `:5514` | `rsyslog`, firewalls, routers |
+| Prometheus Metrics | `GET /metrics` | Prometheus, VictoriaMetrics |
+| AI Agents (MCP) | `log0 mcp --db ./my-logs` | Claude, Cursor, Antigravity |
+
+Ready-to-copy configs for **Vector**, **Fluent Bit**, **OTel Collector**, **Caddy**, and **rsyslog** (including shadow/mirror setups) are in [examples/shippers/](examples/shippers/).
+
+---
+
+## Install
+
+### Prebuilt Binaries
+
+Download the latest release tarball and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/fabriziosalmi/log0/releases) for:
+- Linux `x86_64` (`x86_64-unknown-linux-gnu`)
+- Linux `arm64` (`aarch64-unknown-linux-gnu`)
+- macOS Apple Silicon (`aarch64-apple-darwin`)
+
+### Docker (Distroless, Non-Root, ~55 MB)
+
+```bash
+docker build -t log0:local .
+docker run --rm -p 9420:9420 -p 5514:5514/udp -v log0-data:/data log0:local
+```
+
+### Build from Source
+
+Requires Rust 1.85+ (Edition 2024):
+
+```bash
+cargo build --release -p log0-cli
+./target/release/log0 --help
+```
+
+### Production Deployment Assets
+
+- **systemd (hardened)**: [deploy/systemd/log0.service](deploy/systemd/log0.service)
+- **Kubernetes / Helm**: [deploy/helm/log0/](deploy/helm/log0/)
+- **Homebrew formula**: [deploy/homebrew/log0.rb](deploy/homebrew/log0.rb)
+
+---
+
+## Scaling Out (Without a Complex Cluster)
+
+### Multi-Node Queries (`--peers`)
+
+Run independent `log0` nodes close to your servers and query them together from any node:
+
+```bash
+log0 serve --db ./node1 --listen 0.0.0.0:9420 --peers node2:9420,node3:9420
+```
+
+Queries fan out in parallel and merge deterministically (`count`, `topk`, `histogram`, and chronological `rows`). If a peer is unreachable, responses explicitly flag `"partial": true` and list `failed_peers` (or return HTTP `502` with `--peer-strict`).
+
+### S3 Cold Tiering (`log0 archive`)
+
+Offload immutable segment payloads to any S3-compatible store (verified against **Garage S3**) while keeping tiny local indexes (`manifest.json` + `index.l0i`):
+
+```bash
+LOG0_S3_ACCESS_KEY_ID=... LOG0_S3_SECRET_ACCESS_KEY=... \
+  log0 archive --db ./my-logs --s3-endpoint http://127.0.0.1:3900 --s3-bucket log0-cold --s3-region garage
+```
+
+In end-to-end tests against Garage S3 (1M rows), `log0 archive` freed **93.6% of local NVMe space** while answering `Q1`-`Q10` with **10/10 exactness** and cutting S3 egress by up to **99.7%** (reading only `98 KiB` for phrase queries via HTTP `Range` requests).
+
+---
+
+## Benchmarks
+
+All results below are measured on deterministic corpora (`SplitMix64`, seed `42`) and verified **10/10 exact** against a streaming reference oracle (`log0-bench oracle`).
+
+### 1. Head-to-Head on 1,000,000 Rows (Apple M4 Pro, HTTP Loopback)
+
+Corpus: `infra-waf-smoke` (`432.9 MiB` raw NDJSON). Full tables, 3-epoch schema-drift `app-json` results, and pruning break-tests in [bench/RESULTS_SMOKE.md](bench/RESULTS_SMOKE.md).
+
+| Metric / Query (warm p50) | `log0` (in-proc / HTTP) | VictoriaLogs | ClickHouse | OpenSearch | `ripgrep` (raw) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| Ingest (rows/s) | **640k / 582k** | 249.5k | 371.9k | 28.2k | N/A |
+| On-disk (B/row) | **38.7** (11.7x) | 61.5 | 79.9 | 237.7 | 453.9 |
+| Q1 (needle UUID) | **0.19 / 0.42 ms** | 4.55 ms | 6.76 ms | 1.98 ms | 48.4 ms |
+| Q4 (static phrase) | **0.38 / 0.61 ms** | 29.50 ms | 8.29 ms | 2.55 ms | 46.3 ms |
+| Q6 (URI regex) | **0.56 / 0.71 ms** | 32.44 ms | 8.40 ms | 3.48 ms | 43.8 ms |
+| Q8 (`topk(20)` IP) | **1.54 / 3.63 ms** | 42.73 ms | 13.26 ms | 4.21 ms | N/A |
+| Q10 (multi-field bool) | **0.74 / 0.98 ms** | 7.11 ms | 3.24 ms | 5.94 ms | N/A |
+
+### 2. Single-Node Scale: 50M and 100M Rows on 16 GB RAM (Apple M4)
+
+Streamed directly via OS pipe. Full tables and Linux `POSIX_FADV_DONTNEED` cold-cache CLI results (`Q1`-`Q10` all `3.7 - 9.8 ms`) in [bench/RESULTS_SCALE.md](bench/RESULTS_SCALE.md).
+
+| Metric | 50,000,000 Rows | 100,000,000 Rows |
+| :--- | :---: | :---: |
+| Raw NDJSON stream | 21.14 GiB | 42.27 GiB |
+| On-disk `l0seg` v2 | **1.77 GiB** (`38.07 B/row`, 11.92x) | **3.54 GiB** (`37.97 B/row`, 11.95x) |
+| Sustained ingest | **593k - 629k rows/s** | **620.5k rows/s** (268.6 MiB/s) |
+| Peak memory footprint | **515.1 MiB** (`0 swaps`) | **499.2 MiB** (`0 swaps`) |
+| Q1 (needle UUID, p50) | **0.20 ms** (99.87% pruned) | **0.18 ms** (99.87% pruned) |
+| Q4 (static phrase, p50) | **10.24 ms** (4.8 MiB read) | **20.80 ms** (9.6 MiB read) |
+| Q8 (`topk(20)` IP, p50) | **45.19 ms** | **87.26 ms** |
+
+---
+
+## How It Works (Under the Hood)
+
+- **Immutable columnar segments (`l0seg` v2)**: rows are sorted by `(stream_id, ts)` into 65,536-row micro-blocks, compressed per column with Zstd/LZ4, and verified with hardware-accelerated CRC32 on every read.
+- **Adaptive column encoding**: IPs are stored as native binary or per-block dictionaries (`DictIpAddr`), UUIDs as 16-byte raw values, and repeated log messages/URIs as lossless structural templates (`TemplatedMsg`).
+- **Pre-decompression pruning**: zone maps, 256-bit Split-block Bloom filters, and sound template pre-filters skip up to 99.9% of blocks before decompressing a single byte.
+- **Zero-allocation execution**: `mmap` reads, thread-local Zstd decompressors, and parallel `rayon` `try_fold`/`try_reduce` aggregations.
+
+---
+
+## Verification, Contributing, and License
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --release --workspace
+```
+
+- Contributing guidelines: [CONTRIBUTING.md](CONTRIBUTING.md)
+- Security policy: [SECURITY.md](SECURITY.md)
+- Code of Conduct: [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)
+- License: [Apache-2.0](LICENSE)

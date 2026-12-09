@@ -1,0 +1,422 @@
+mod mcp;
+mod peers;
+mod server;
+
+use std::io::{self, BufReader};
+use std::path::PathBuf;
+use std::time::Instant;
+
+use clap::{Parser, Subcommand, ValueEnum};
+use log0_core::{
+    CompressionCodec, Database, IngestConfig, QueryOptions, QueryOutput, archive_segments_to_s3,
+    compact_segments, ingest_ndjson, ingest_ndjson_reader, inspect_database, prune_before,
+    time::parse_rfc3339_ns,
+};
+
+#[derive(Parser)]
+#[command(
+    name = "log0",
+    version,
+    about = "Single-node, NVMe-first, log-shaped data search engine"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Copy, Clone, Debug, ValueEnum)]
+enum OutputFormat {
+    Table,
+    Ndjson,
+    Csv,
+}
+
+#[derive(Copy, Clone, Debug, ValueEnum)]
+enum CodecArg {
+    Zstd,
+    Lz4,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Ingest NDJSON logs (plain file, .zst, or '-' for stdin) into l0seg v2 segments
+    Ingest {
+        /// Target database directory
+        #[arg(long)]
+        db: PathBuf,
+        /// Input file path (supports .ndjson, .zst, or '-' for stdin)
+        input: String,
+        #[arg(long, value_enum, default_value_t = CodecArg::Zstd)]
+        codec: CodecArg,
+        #[arg(long, default_value_t = 3)]
+        zstd_level: i32,
+        #[arg(long, default_value_t = 262_144)]
+        max_segment_rows: usize,
+    },
+    /// Query a log0 database using the pipe query language
+    Query {
+        /// Database directory
+        #[arg(long)]
+        db: PathBuf,
+        /// Pipe query string, e.g. `msg~"upstream timed out" | count`
+        query: String,
+        #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
+        format: OutputFormat,
+        /// Print block pruning, decompression, byte read, and timing diagnostics to stderr
+        #[arg(long, default_value_t = false)]
+        explain: bool,
+    },
+    /// Inspect segment inventory, compression ratios, template counts, and inferred schemas
+    Inspect {
+        #[arg(long)]
+        db: PathBuf,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Compact small segments into target-sized immutable segments (crash-safe atomic swap)
+    Compact {
+        #[arg(long)]
+        db: PathBuf,
+        #[arg(long, default_value_t = 1_048_576)]
+        target_rows: usize,
+        #[arg(long, value_enum, default_value_t = CodecArg::Zstd)]
+        codec: CodecArg,
+        #[arg(long, default_value_t = 3)]
+        zstd_level: i32,
+    },
+    /// Instantly drop segments whose max_ts is strictly older than the given RFC3339 cutoff
+    Prune {
+        #[arg(long)]
+        db: PathBuf,
+        /// RFC3339 UTC timestamp cutoff (e.g. 2026-01-04T00:00:00Z)
+        #[arg(long)]
+        before: String,
+    },
+    /// Run single-binary HTTP/OTLP/Syslog/Loki-push live ingestion and query daemon
+    Serve {
+        #[arg(long)]
+        db: PathBuf,
+        #[arg(long, default_value = "127.0.0.1:9420")]
+        listen: String,
+        #[arg(long)]
+        syslog_udp: Option<String>,
+        #[arg(long, default_value_t = 2)]
+        flush_secs: u64,
+        #[arg(long, default_value_t = 262_144)]
+        max_buffer_rows: usize,
+        #[arg(long, value_enum, default_value_t = CodecArg::Zstd)]
+        codec: CodecArg,
+        #[arg(long, default_value_t = 3)]
+        zstd_level: i32,
+        /// Auto-compaction check interval in seconds (0 disables background compaction)
+        #[arg(long, default_value_t = 300)]
+        compact_interval_secs: u64,
+        /// Minimum active segments before background auto-compaction triggers
+        #[arg(long, default_value_t = 8)]
+        compact_min_segments: usize,
+        /// Target rows per compacted segment
+        #[arg(long, default_value_t = 1_048_576)]
+        compact_target_rows: usize,
+        /// Optional comma-separated list of peer log0 serve endpoints for stateless fan-out queries
+        #[arg(long, value_delimiter = ',')]
+        peers: Vec<String>,
+        /// Per-peer HTTP query timeout in milliseconds
+        #[arg(long, default_value_t = 5000)]
+        peer_timeout_ms: u64,
+        /// Fail federated queries with HTTP 502 if any peer is unreachable (default: explicit partial=true)
+        #[arg(long, default_value_t = false)]
+        peer_strict: bool,
+    },
+    /// Offload immutable segment data.l0b files to S3 cold storage (keeping manifest.json + index.l0i local)
+    Archive {
+        #[arg(long)]
+        db: PathBuf,
+        #[arg(long)]
+        s3_endpoint: String,
+        #[arg(long)]
+        s3_bucket: String,
+        #[arg(long, default_value = "garage")]
+        s3_region: String,
+        #[arg(long, default_value = "segments")]
+        s3_prefix: String,
+        /// Keep the N most recent segments on local NVMe
+        #[arg(long, default_value_t = 0)]
+        keep_local: usize,
+    },
+    /// Run native stdio MCP server exposing log0_inspect, log0_templates, and log0_query to AI agents
+    Mcp {
+        #[arg(long)]
+        db: PathBuf,
+    },
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let cli = Cli::parse();
+
+    match cli.command {
+        Commands::Ingest {
+            db,
+            input,
+            codec,
+            zstd_level,
+            max_segment_rows,
+        } => {
+            let cfg = IngestConfig {
+                max_segment_rows,
+                block_rows: 65_536,
+                codec: match codec {
+                    CodecArg::Zstd => CompressionCodec::Zstd,
+                    CodecArg::Lz4 => CompressionCodec::Lz4,
+                },
+                zstd_level,
+                max_columns: 256,
+            };
+            let t0 = Instant::now();
+            let stats = if input == "-" {
+                let stdin = io::stdin();
+                let mut reader = BufReader::with_capacity(1024 * 1024, stdin.lock());
+                ingest_ndjson_reader(&mut reader, &db, &cfg)?
+            } else {
+                ingest_ndjson(std::path::Path::new(&input), &db, &cfg)?
+            };
+            let elapsed = t0.elapsed().as_secs_f64();
+            let raw_mib = (stats.raw_bytes_read as f64) / (1024.0 * 1024.0);
+            let disk_mib = (stats.disk_bytes as f64) / (1024.0 * 1024.0);
+            println!(
+                "ingested {} rows ({:.2} MiB) into {} segments in {:.3}s ({:.1} rows/s, {:.2} MiB/s) | disk={:.2} MiB ({:.2} B/row)",
+                stats.rows_ingested,
+                raw_mib,
+                stats.segments_written,
+                elapsed,
+                (stats.rows_ingested as f64) / elapsed.max(1e-6),
+                raw_mib / elapsed.max(1e-6),
+                disk_mib,
+                (stats.disk_bytes as f64) / (stats.rows_ingested.max(1) as f64),
+            );
+        }
+        Commands::Query {
+            db,
+            query,
+            format,
+            explain,
+        } => {
+            let t_open = Instant::now();
+            let database = Database::open(&db)?;
+            let open_ms = t_open.elapsed().as_secs_f64() * 1000.0;
+
+            let t_q = Instant::now();
+            let (output, stats) = database.execute_query(&query, QueryOptions::default())?;
+            let q_ms = t_q.elapsed().as_secs_f64() * 1000.0;
+
+            match format {
+                OutputFormat::Ndjson => match &output {
+                    QueryOutput::Rows { rows } => {
+                        for r in rows {
+                            println!("{}", serde_json::to_string(r)?);
+                        }
+                    }
+                    other => println!("{}", serde_json::to_string(other)?),
+                },
+                OutputFormat::Csv => match &output {
+                    QueryOutput::Count { count } => {
+                        println!("count");
+                        println!("{count}");
+                    }
+                    QueryOutput::TopK { entries } => {
+                        println!("key,count");
+                        for (k, c) in entries {
+                            println!("{k},{c}");
+                        }
+                    }
+                    QueryOutput::Histogram { buckets, .. } => {
+                        println!("bucket,count");
+                        for (b, c) in buckets {
+                            println!("{b},{c}");
+                        }
+                    }
+                    QueryOutput::Rows { rows } => {
+                        for r in rows {
+                            println!("{}", serde_json::to_string(r)?);
+                        }
+                    }
+                },
+                OutputFormat::Table => match &output {
+                    QueryOutput::Count { count } => {
+                        println!("count: {count}");
+                    }
+                    QueryOutput::TopK { entries } => {
+                        println!("{:<40} {:>10}", "key", "count");
+                        println!("{}", "-".repeat(52));
+                        for (k, c) in entries {
+                            println!("{:<40} {:>10}", k, c);
+                        }
+                    }
+                    QueryOutput::Histogram { total, buckets } => {
+                        println!("total: {total} ({} non-empty buckets)", buckets.len());
+                        for (b, c) in buckets.iter().take(20) {
+                            println!("  {b}  {c}");
+                        }
+                        if buckets.len() > 20 {
+                            println!("  ... ({} more buckets)", buckets.len() - 20);
+                        }
+                    }
+                    QueryOutput::Rows { rows } => {
+                        for r in rows {
+                            println!("{}", serde_json::to_string(r)?);
+                        }
+                    }
+                },
+            }
+
+            if explain {
+                let skip_pct = if stats.blocks_total > 0 {
+                    100.0 * (1.0 - (stats.blocks_scanned as f64) / (stats.blocks_total as f64))
+                } else {
+                    0.0
+                };
+                eprintln!(
+                    "[explain] open={:.2}ms | query={:.2}ms | blocks={}/{} (pruned {:.1}%) | chunks={} | read={:.1} KiB",
+                    open_ms,
+                    q_ms,
+                    stats.blocks_scanned,
+                    stats.blocks_total,
+                    skip_pct,
+                    stats.chunks_decompressed,
+                    (stats.bytes_read as f64) / 1024.0
+                );
+            }
+        }
+        Commands::Inspect { db, json } => {
+            let report = inspect_database(&db)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "log0 db: {} segments | {} rows | {:.2} MiB ({:.2} B/row)",
+                    report.total_segments,
+                    report.total_rows,
+                    (report.total_disk_bytes as f64) / (1024.0 * 1024.0),
+                    report.bytes_per_row
+                );
+                for s in &report.segments {
+                    println!(
+                        "  {} | rows={} | blks={} | {:.2} MiB ({:.2} B/row) | streams={} | templates={} | {} .. {}",
+                        s.name,
+                        s.rows,
+                        s.blocks,
+                        (s.disk_bytes as f64) / (1024.0 * 1024.0),
+                        s.bytes_per_row,
+                        s.streams,
+                        s.templates,
+                        s.min_ts,
+                        s.max_ts
+                    );
+                }
+            }
+        }
+        Commands::Compact {
+            db,
+            target_rows,
+            codec,
+            zstd_level,
+        } => {
+            let cfg = IngestConfig {
+                max_segment_rows: target_rows,
+                block_rows: 65_536,
+                codec: match codec {
+                    CodecArg::Zstd => CompressionCodec::Zstd,
+                    CodecArg::Lz4 => CompressionCodec::Lz4,
+                },
+                zstd_level,
+                max_columns: 256,
+            };
+            let t0 = Instant::now();
+            let rep = compact_segments(&db, target_rows, &cfg)?;
+            println!(
+                "compacted {} -> {} segments ({} rows) in {:.3}s | disk {:.2} MiB -> {:.2} MiB",
+                rep.segments_before,
+                rep.segments_after,
+                rep.rows_compacted,
+                t0.elapsed().as_secs_f64(),
+                (rep.disk_bytes_before as f64) / (1024.0 * 1024.0),
+                (rep.disk_bytes_after as f64) / (1024.0 * 1024.0),
+            );
+        }
+        Commands::Prune { db, before } => {
+            let cutoff_ns = parse_rfc3339_ns(&before)
+                .ok_or_else(|| format!("invalid RFC3339 timestamp: {before}"))?;
+            let rep = prune_before(&db, cutoff_ns)?;
+            println!(
+                "pruned {} segments ({} rows, {:.2} MiB freed) | {} segments remaining",
+                rep.segments_removed,
+                rep.rows_removed,
+                (rep.bytes_freed as f64) / (1024.0 * 1024.0),
+                rep.segments_remaining
+            );
+        }
+        Commands::Serve {
+            db,
+            listen,
+            syslog_udp,
+            flush_secs,
+            max_buffer_rows,
+            codec,
+            zstd_level,
+            compact_interval_secs,
+            compact_min_segments,
+            compact_target_rows,
+            peers,
+            peer_timeout_ms,
+            peer_strict,
+        } => {
+            server::run_serve(server::ServeConfig {
+                db_dir: db,
+                listen_addr: listen,
+                syslog_udp,
+                flush_secs,
+                max_buffer_rows,
+                codec: match codec {
+                    CodecArg::Zstd => CompressionCodec::Zstd,
+                    CodecArg::Lz4 => CompressionCodec::Lz4,
+                },
+                zstd_level,
+                compact_interval_secs,
+                compact_min_segments,
+                compact_target_rows,
+                peers,
+                peer_timeout_ms,
+                peer_strict,
+            })?;
+        }
+        Commands::Archive {
+            db,
+            s3_endpoint,
+            s3_bucket,
+            s3_region,
+            s3_prefix,
+            keep_local,
+        } => {
+            let rep = archive_segments_to_s3(
+                &db,
+                &s3_endpoint,
+                &s3_region,
+                &s3_bucket,
+                &s3_prefix,
+                keep_local,
+            )?;
+            println!(
+                "archived {} segments (skipped {}) to s3://{}/{} | local disk freed={:.2} MiB",
+                rep.segments_archived,
+                rep.segments_skipped,
+                rep.bucket,
+                rep.prefix,
+                (rep.local_bytes_freed as f64) / (1024.0 * 1024.0)
+            );
+        }
+        Commands::Mcp { db } => {
+            mcp::run_mcp(&db)?;
+        }
+    }
+
+    Ok(())
+}

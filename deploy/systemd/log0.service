@@ -1,0 +1,37 @@
+[Unit]
+Description=log0 single-node NVMe log search engine
+Documentation=https://github.com/fabriziosalmi/log0
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=log0
+StateDirectoryMode=0750
+ExecStart=/usr/local/bin/log0 serve \
+  --db /var/lib/log0 \
+  --listen 127.0.0.1:9420 \
+  --syslog-udp 127.0.0.1:5514 \
+  --flush-secs 5 \
+  --compact-interval-secs 300
+Restart=on-failure
+RestartSec=3s
+LimitNOFILE=65536
+MemoryMax=2G
+
+# Hardening
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+RestrictRealtime=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,18 @@
+# Caddy drop-in recipe: emit structured JSON access logs for log0
+# Ingest live via Vector/Fluent Bit, or pipe directly:
+#   tail -F /var/log/caddy/access.log | log0 ingest --db /var/lib/log0 -
+
+{
+	log {
+		output file /var/log/caddy/access.log {
+			roll_size 100MiB
+			roll_keep 5
+		}
+		format json
+	}
+}
+
+:8080 {
+	log
+	respond "ok" 200
+}

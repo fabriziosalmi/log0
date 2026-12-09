@@ -1,0 +1,11 @@
+apiVersion: 1
+
+providers:
+  - name: log0
+    orgId: 1
+    folder: log0
+    type: file
+    disableDeletion: false
+    editable: true
+    options:
+      path: /etc/grafana/provisioning/dashboards/json

@@ -1,0 +1,264 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 1200" width="1200" height="1200">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0B1120"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+    <linearGradient id="emeraldGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#10B981"/>
+      <stop offset="100%" stop-color="#34D399"/>
+    </linearGradient>
+    <linearGradient id="cyanGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#06B6D4"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+    <style>
+      .title { font: 700 36px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; fill: #F8FAFC; }
+      .subtitle { font: 400 14px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; fill: #94A3B8; }
+      .panel-title { font: 700 19px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; fill: #F1F5F9; }
+      .panel-sub { font: 400 12.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; fill: #94A3B8; }
+      .sec-label { font: 600 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; fill: #CBD5E1; letter-spacing: 0.6px; }
+      .bar-label { font: 500 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; fill: #CBD5E1; }
+      .bar-label-hl { font: 700 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; fill: #34D399; }
+      .bar-val { font: 600 12px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #E2E8F0; }
+      .bar-val-hl { font: 700 12px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #34D399; }
+      .kpi-val { font: 700 22px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #34D399; }
+      .kpi-lbl { font: 500 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; fill: #94A3B8; }
+      .footer { font: 500 12.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #94A3B8; }
+      .badge-txt { font: 700 12px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #052E16; }
+    </style>
+  </defs>
+
+  <!-- Background -->
+  <rect width="1200" height="1200" fill="url(#bgGrad)"/>
+
+  <!-- Header -->
+  <text x="36" y="58" class="title">log0</text>
+  <rect x="122" y="32" width="70" height="26" rx="13" fill="#10B981"/>
+  <text x="157" y="49" text-anchor="middle" class="badge-txt">v1.0.0</text>
+  <text x="206" y="53" style="font: 500 21px -apple-system, BlinkMacSystemFont, sans-serif; fill: #CBD5E1;">Single-Node, NVMe-First Log Search Engine in Rust</text>
+  <text x="36" y="84" class="subtitle">Deterministic SplitMix64 infra-waf corpus | 10/10 exactness verified against streaming oracle | Apple M4 (16 GB RAM)</text>
+  <line x1="36" y1="102" x2="1164" y2="102" stroke="#1E293B" stroke-width="1.5"/>
+
+  <!-- Left Panel -->
+  <rect x="36" y="122" width="554" height="1004" rx="14" fill="#111C33" stroke="#1E293B" stroke-width="1.5"/>
+  <text x="58" y="158" class="panel-title">1M Rows Head-to-Head</text>
+  <text x="58" y="178" class="panel-sub">432.9 MiB raw NDJSON | vs VictoriaLogs, ClickHouse, OpenSearch, ripgrep</text>
+
+  <text x="58" y="214" class="sec-label">ON-DISK FOOTPRINT (B/ROW, LOWER IS BETTER)</text>
+  <rect x="166" y="230" width="240" height="17" rx="4" fill="#1E293B"/>
+  <rect x="166" y="230" width="37.9" height="17" rx="4" fill="url(#emeraldGrad)"/>
+  <text x="156" y="243" text-anchor="end" class="bar-label-hl">log0 (l0seg v2)</text>
+  <text x="416" y="243" class="bar-val-hl">38.7 B (11.7x)</text>
+  <rect x="166" y="259" width="240" height="17" rx="4" fill="#1E293B"/>
+  <rect x="166" y="259" width="60.2" height="17" rx="4" fill="#475569"/>
+  <text x="156" y="272" text-anchor="end" class="bar-label">VictoriaLogs</text>
+  <text x="416" y="272" class="bar-val">61.5 B (7.4x)</text>
+  <rect x="166" y="288" width="240" height="17" rx="4" fill="#1E293B"/>
+  <rect x="166" y="288" width="78.3" height="17" rx="4" fill="#475569"/>
+  <text x="156" y="301" text-anchor="end" class="bar-label">ClickHouse</text>
+  <text x="416" y="301" class="bar-val">79.9 B (5.7x)</text>
+  <rect x="166" y="317" width="240" height="17" rx="4" fill="#1E293B"/>
+  <rect x="166" y="317" width="232.9" height="17" rx="4" fill="#475569"/>
+  <text x="156" y="330" text-anchor="end" class="bar-label">OpenSearch</text>
+  <text x="416" y="330" class="bar-val">237.7 B (1.9x)</text>
+  <text x="58" y="372" class="sec-label">INGEST THROUGHPUT (ROWS/S, HIGHER IS BETTER)</text>
+  <rect x="166" y="388" width="240" height="17" rx="4" fill="#1E293B"/>
+  <rect x="166" y="388" width="236.3" height="17" rx="4" fill="url(#emeraldGrad)"/>
+  <text x="156" y="401" text-anchor="end" class="bar-label-hl">log0 (CLI)</text>
+  <text x="416" y="401" class="bar-val-hl">640k /s</text>
+  <rect x="166" y="416" width="240" height="17" rx="4" fill="#1E293B"/>
+  <rect x="166" y="416" width="214.7" height="17" rx="4" fill="url(#emeraldGrad)"/>
+  <text x="156" y="429" text-anchor="end" class="bar-label-hl">log0 (HTTP)</text>
+  <text x="416" y="429" class="bar-val-hl">582k /s</text>
+  <rect x="166" y="444" width="240" height="17" rx="4" fill="#1E293B"/>
+  <rect x="166" y="444" width="137.3" height="17" rx="4" fill="#475569"/>
+  <text x="156" y="457" text-anchor="end" class="bar-label">ClickHouse</text>
+  <text x="416" y="457" class="bar-val">372k /s</text>
+  <rect x="166" y="472" width="240" height="17" rx="4" fill="#1E293B"/>
+  <rect x="166" y="472" width="92.1" height="17" rx="4" fill="#475569"/>
+  <text x="156" y="485" text-anchor="end" class="bar-label">VictoriaLogs</text>
+  <text x="416" y="485" class="bar-val">250k /s</text>
+  <rect x="166" y="500" width="240" height="17" rx="4" fill="#1E293B"/>
+  <rect x="166" y="500" width="10.4" height="17" rx="4" fill="#475569"/>
+  <text x="156" y="513" text-anchor="end" class="bar-label">OpenSearch</text>
+  <text x="416" y="513" class="bar-val">28k /s</text>
+  <text x="58" y="556" class="sec-label">Q1: NEEDLE UUID LOOKUP (WARM P50 MS, LOWER IS BETTER)</text>
+  <rect x="166" y="572" width="240" height="16" rx="4" fill="#1E293B"/>
+  <rect x="166" y="572" width="4.0" height="16" rx="4" fill="url(#emeraldGrad)"/>
+  <text x="156" y="585" text-anchor="end" class="bar-label-hl">log0 (in-proc)</text>
+  <text x="416" y="585" class="bar-val-hl">0.19 ms (1/16)</text>
+  <rect x="166" y="598" width="240" height="16" rx="4" fill="#1E293B"/>
+  <rect x="166" y="598" width="4.0" height="16" rx="4" fill="url(#emeraldGrad)"/>
+  <text x="156" y="611" text-anchor="end" class="bar-label-hl">log0 (HTTP)</text>
+  <text x="416" y="611" class="bar-val-hl">0.42 ms</text>
+  <rect x="166" y="624" width="240" height="16" rx="4" fill="#1E293B"/>
+  <rect x="166" y="624" width="9.5" height="16" rx="4" fill="#475569"/>
+  <text x="156" y="637" text-anchor="end" class="bar-label">OpenSearch</text>
+  <text x="416" y="637" class="bar-val">1.98 ms</text>
+  <rect x="166" y="650" width="240" height="16" rx="4" fill="#1E293B"/>
+  <rect x="166" y="650" width="21.8" height="16" rx="4" fill="#475569"/>
+  <text x="156" y="663" text-anchor="end" class="bar-label">VictoriaLogs</text>
+  <text x="416" y="663" class="bar-val">4.55 ms</text>
+  <rect x="166" y="676" width="240" height="16" rx="4" fill="#1E293B"/>
+  <rect x="166" y="676" width="32.4" height="16" rx="4" fill="#475569"/>
+  <text x="156" y="689" text-anchor="end" class="bar-label">ClickHouse</text>
+  <text x="416" y="689" class="bar-val">6.76 ms</text>
+  <rect x="166" y="702" width="240" height="16" rx="4" fill="#1E293B"/>
+  <rect x="166" y="702" width="232.2" height="16" rx="4" fill="#475569"/>
+  <text x="156" y="715" text-anchor="end" class="bar-label">ripgrep (raw)</text>
+  <text x="416" y="715" class="bar-val">48.4 ms (255x)</text>
+  <text x="58" y="756" class="sec-label">Q4: STATIC PHRASE SEARCH (WARM P50 MS, LOWER IS BETTER)</text>
+  <rect x="166" y="772" width="240" height="16" rx="4" fill="#1E293B"/>
+  <rect x="166" y="772" width="4.0" height="16" rx="4" fill="url(#emeraldGrad)"/>
+  <text x="156" y="785" text-anchor="end" class="bar-label-hl">log0 (in-proc)</text>
+  <text x="416" y="785" class="bar-val-hl">0.38 ms (98 KiB)</text>
+  <rect x="166" y="798" width="240" height="16" rx="4" fill="#1E293B"/>
+  <rect x="166" y="798" width="12.8" height="16" rx="4" fill="#475569"/>
+  <text x="156" y="811" text-anchor="end" class="bar-label">OpenSearch</text>
+  <text x="416" y="811" class="bar-val">2.55 ms</text>
+  <rect x="166" y="824" width="240" height="16" rx="4" fill="#1E293B"/>
+  <rect x="166" y="824" width="41.4" height="16" rx="4" fill="#475569"/>
+  <text x="156" y="837" text-anchor="end" class="bar-label">ClickHouse</text>
+  <text x="416" y="837" class="bar-val">8.29 ms</text>
+  <rect x="166" y="850" width="240" height="16" rx="4" fill="#1E293B"/>
+  <rect x="166" y="850" width="147.5" height="16" rx="4" fill="#475569"/>
+  <text x="156" y="863" text-anchor="end" class="bar-label">VictoriaLogs</text>
+  <text x="416" y="863" class="bar-val">29.5 ms</text>
+  <rect x="166" y="876" width="240" height="16" rx="4" fill="#1E293B"/>
+  <rect x="166" y="876" width="231.7" height="16" rx="4" fill="#475569"/>
+  <text x="156" y="889" text-anchor="end" class="bar-label">ripgrep (raw)</text>
+  <text x="416" y="889" class="bar-val">46.3 ms</text>
+  <text x="58" y="934" class="sec-label">Q8: TOP-20 CLIENT IP (WARM P50 MS, LOWER IS BETTER)</text>
+  <rect x="166" y="950" width="240" height="16" rx="4" fill="#1E293B"/>
+  <rect x="166" y="950" width="8.2" height="16" rx="4" fill="url(#emeraldGrad)"/>
+  <text x="156" y="963" text-anchor="end" class="bar-label-hl">log0 (in-proc)</text>
+  <text x="416" y="963" class="bar-val-hl">1.54 ms</text>
+  <rect x="166" y="976" width="240" height="16" rx="4" fill="#1E293B"/>
+  <rect x="166" y="976" width="22.5" height="16" rx="4" fill="#475569"/>
+  <text x="156" y="989" text-anchor="end" class="bar-label">OpenSearch</text>
+  <text x="416" y="989" class="bar-val">4.21 ms</text>
+  <rect x="166" y="1002" width="240" height="16" rx="4" fill="#1E293B"/>
+  <rect x="166" y="1002" width="70.7" height="16" rx="4" fill="#475569"/>
+  <text x="156" y="1015" text-anchor="end" class="bar-label">ClickHouse</text>
+  <text x="416" y="1015" class="bar-val">13.3 ms</text>
+  <rect x="166" y="1028" width="240" height="16" rx="4" fill="#1E293B"/>
+  <rect x="166" y="1028" width="227.9" height="16" rx="4" fill="#475569"/>
+  <text x="156" y="1041" text-anchor="end" class="bar-label">VictoriaLogs</text>
+  <text x="416" y="1041" class="bar-val">42.7 ms</text>
+  <rect x="58" y="1066" width="510" height="38" rx="8" fill="#0F172A" stroke="#1E293B" stroke-width="1"/>
+  <text x="313" y="1089" text-anchor="middle" style="font: 600 11.5px ui-monospace, SFMono-Regular, monospace; fill:#CBD5E1;">ripgrep (.zst): 222 - 346 ms | log0 wins 10/10 in-proc &amp; HTTP</text>
+
+  <!-- Right Panel -->
+  <rect x="610" y="122" width="554" height="1004" rx="14" fill="#111C33" stroke="#1E293B" stroke-width="1.5"/>
+  <text x="632" y="158" class="panel-title">50M &amp; 100M Rows on 16 GB RAM</text>
+  <text x="632" y="178" class="panel-sub">Apple M4 (10-core, 16 GB RAM) | Streaming OS pipe | Zero swaps</text>
+
+  <rect x="632" y="198" width="162" height="84" rx="10" fill="#0F172A" stroke="#1E293B" stroke-width="1.5"/>
+  <text x="646" y="232" class="kpi-val">3.54 GiB</text>
+  <text x="646" y="252" class="kpi-lbl" style="fill:#CBD5E1;">100M on disk (11.95x)</text>
+  <text x="646" y="268" class="kpi-lbl">from 42.27 GiB raw</text>
+
+  <rect x="806" y="198" width="162" height="84" rx="10" fill="#0F172A" stroke="#1E293B" stroke-width="1.5"/>
+  <text x="820" y="232" class="kpi-val">620k /s</text>
+  <text x="820" y="252" class="kpi-lbl" style="fill:#CBD5E1;">Sustained ingest</text>
+  <text x="820" y="268" class="kpi-lbl">268.6 MiB/s (161s)</text>
+
+  <rect x="980" y="198" width="162" height="84" rx="10" fill="#0F172A" stroke="#1E293B" stroke-width="1.5"/>
+  <text x="994" y="232" class="kpi-val">499 MiB</text>
+  <text x="994" y="252" class="kpi-lbl" style="fill:#CBD5E1;">Peak memory</text>
+  <text x="994" y="268" class="kpi-lbl">0 swaps on 16 GB</text>
+
+  <text x="632" y="316" class="sec-label">QUERY LATENCY: 50M VS 100M ROWS (WARM P50 MS)</text>
+  <rect x="632" y="330" width="12" height="12" rx="3" fill="url(#emeraldGrad)"/>
+  <text x="650" y="340" class="panel-sub" style="fill:#E2E8F0;">50M rows (1.77 GiB, 763 blks)</text>
+  <rect x="868" y="330" width="12" height="12" rx="3" fill="url(#cyanGrad)"/>
+  <text x="886" y="340" class="panel-sub" style="fill:#E2E8F0;">100M rows (3.54 GiB, 1,526 blks)</text>
+
+  <text x="742" y="380" text-anchor="end" class="bar-label" style="fill:#E2E8F0;">Q1  Needle UUID</text>
+  <text x="742" y="397" text-anchor="end" style="font: 400 10.5px ui-monospace, monospace; fill:#64748B;">99.9% pruned</text>
+  <rect x="754" y="367" width="290" height="15" rx="3" fill="#1E293B"/>
+  <rect x="754" y="367" width="4.0" height="15" rx="3" fill="url(#emeraldGrad)"/>
+  <text x="1054" y="379" class="bar-val-hl"> 0.20 ms</text>
+  <rect x="754" y="387" width="290" height="15" rx="3" fill="#1E293B"/>
+  <rect x="754" y="387" width="4.0" height="15" rx="3" fill="url(#cyanGrad)"/>
+  <text x="1054" y="399" class="bar-val" style="fill:#38BDF8;"> 0.18 ms</text>
+  <text x="742" y="448" text-anchor="end" class="bar-label" style="fill:#E2E8F0;">Q10 Multi-field</text>
+  <text x="742" y="465" text-anchor="end" style="font: 400 10.5px ui-monospace, monospace; fill:#64748B;">92.5% pruned</text>
+  <rect x="754" y="435" width="290" height="15" rx="3" fill="#1E293B"/>
+  <rect x="754" y="435" width="20.3" height="15" rx="3" fill="url(#emeraldGrad)"/>
+  <text x="1054" y="447" class="bar-val-hl"> 6.44 ms</text>
+  <rect x="754" y="455" width="290" height="15" rx="3" fill="#1E293B"/>
+  <rect x="754" y="455" width="37.6" height="15" rx="3" fill="url(#cyanGrad)"/>
+  <text x="1054" y="467" class="bar-val" style="fill:#38BDF8;">11.94 ms</text>
+  <text x="742" y="516" text-anchor="end" class="bar-label" style="fill:#E2E8F0;">Q5  Rare substr</text>
+  <text x="742" y="533" text-anchor="end" style="font: 400 10.5px ui-monospace, monospace; fill:#64748B;">9.6 MiB read</text>
+  <rect x="754" y="503" width="290" height="15" rx="3" fill="#1E293B"/>
+  <rect x="754" y="503" width="30.2" height="15" rx="3" fill="url(#emeraldGrad)"/>
+  <text x="1054" y="515" class="bar-val-hl"> 9.59 ms</text>
+  <rect x="754" y="523" width="290" height="15" rx="3" fill="#1E293B"/>
+  <rect x="754" y="523" width="60.4" height="15" rx="3" fill="url(#cyanGrad)"/>
+  <text x="1054" y="535" class="bar-val" style="fill:#38BDF8;">19.15 ms</text>
+  <text x="742" y="584" text-anchor="end" class="bar-label" style="fill:#E2E8F0;">Q4  Static phrase</text>
+  <text x="742" y="601" text-anchor="end" style="font: 400 10.5px ui-monospace, monospace; fill:#64748B;">9.6 MiB read</text>
+  <rect x="754" y="571" width="290" height="15" rx="3" fill="#1E293B"/>
+  <rect x="754" y="571" width="32.3" height="15" rx="3" fill="url(#emeraldGrad)"/>
+  <text x="1054" y="583" class="bar-val-hl">10.24 ms</text>
+  <rect x="754" y="591" width="290" height="15" rx="3" fill="#1E293B"/>
+  <rect x="754" y="591" width="65.6" height="15" rx="3" fill="url(#cyanGrad)"/>
+  <text x="1054" y="603" class="bar-val" style="fill:#38BDF8;">20.80 ms</text>
+  <text x="742" y="652" text-anchor="end" class="bar-label" style="fill:#E2E8F0;">Q3  CIDR /16 24h</text>
+  <text x="742" y="669" text-anchor="end" style="font: 400 10.5px ui-monospace, monospace; fill:#64748B;">85.5% pruned</text>
+  <rect x="754" y="639" width="290" height="15" rx="3" fill="#1E293B"/>
+  <rect x="754" y="639" width="36.8" height="15" rx="3" fill="url(#emeraldGrad)"/>
+  <text x="1054" y="651" class="bar-val-hl">11.69 ms</text>
+  <rect x="754" y="659" width="290" height="15" rx="3" fill="#1E293B"/>
+  <rect x="754" y="659" width="64.2" height="15" rx="3" fill="url(#cyanGrad)"/>
+  <text x="1054" y="671" class="bar-val" style="fill:#38BDF8;">20.38 ms</text>
+  <text x="742" y="720" text-anchor="end" class="bar-label" style="fill:#E2E8F0;">Q6  URI regex</text>
+  <text x="742" y="737" text-anchor="end" style="font: 400 10.5px ui-monospace, monospace; fill:#64748B;">36.8 MiB read</text>
+  <rect x="754" y="707" width="290" height="15" rx="3" fill="#1E293B"/>
+  <rect x="754" y="707" width="44.8" height="15" rx="3" fill="url(#emeraldGrad)"/>
+  <text x="1054" y="719" class="bar-val-hl">14.20 ms</text>
+  <rect x="754" y="727" width="290" height="15" rx="3" fill="#1E293B"/>
+  <rect x="754" y="727" width="90.0" height="15" rx="3" fill="url(#cyanGrad)"/>
+  <text x="1054" y="739" class="bar-val" style="fill:#38BDF8;">28.56 ms</text>
+  <text x="742" y="788" text-anchor="end" class="bar-label" style="fill:#E2E8F0;">Q9  5m histogram</text>
+  <text x="742" y="805" text-anchor="end" style="font: 400 10.5px ui-monospace, monospace; fill:#64748B;">73.9% pruned</text>
+  <rect x="754" y="775" width="290" height="15" rx="3" fill="#1E293B"/>
+  <rect x="754" y="775" width="50.2" height="15" rx="3" fill="url(#emeraldGrad)"/>
+  <text x="1054" y="787" class="bar-val-hl">15.92 ms</text>
+  <rect x="754" y="795" width="290" height="15" rx="3" fill="#1E293B"/>
+  <rect x="754" y="795" width="88.6" height="15" rx="3" fill="url(#cyanGrad)"/>
+  <text x="1054" y="807" class="bar-val" style="fill:#38BDF8;">28.11 ms</text>
+  <text x="742" y="856" text-anchor="end" class="bar-label" style="fill:#E2E8F0;">Q2  Exact IPv4</text>
+  <text x="742" y="873" text-anchor="end" style="font: 400 10.5px ui-monospace, monospace; fill:#64748B;">DictIpAddr</text>
+  <rect x="754" y="843" width="290" height="15" rx="3" fill="#1E293B"/>
+  <rect x="754" y="843" width="66.1" height="15" rx="3" fill="url(#emeraldGrad)"/>
+  <text x="1054" y="855" class="bar-val-hl">20.98 ms</text>
+  <rect x="754" y="863" width="290" height="15" rx="3" fill="#1E293B"/>
+  <rect x="754" y="863" width="132.4" height="15" rx="3" fill="url(#cyanGrad)"/>
+  <text x="1054" y="875" class="bar-val" style="fill:#38BDF8;">41.99 ms</text>
+  <text x="742" y="924" text-anchor="end" class="bar-label" style="fill:#E2E8F0;">Q7  Numeric range</text>
+  <text x="742" y="941" text-anchor="end" style="font: 400 10.5px ui-monospace, monospace; fill:#64748B;">full scan</text>
+  <rect x="754" y="911" width="290" height="15" rx="3" fill="#1E293B"/>
+  <rect x="754" y="911" width="118.7" height="15" rx="3" fill="url(#emeraldGrad)"/>
+  <text x="1054" y="923" class="bar-val-hl">37.65 ms</text>
+  <rect x="754" y="931" width="290" height="15" rx="3" fill="#1E293B"/>
+  <rect x="754" y="931" width="236.4" height="15" rx="3" fill="url(#cyanGrad)"/>
+  <text x="1054" y="943" class="bar-val" style="fill:#38BDF8;">75.00 ms</text>
+  <text x="742" y="992" text-anchor="end" class="bar-label" style="fill:#E2E8F0;">Q8  Top-20 IP</text>
+  <text x="742" y="1009" text-anchor="end" style="font: 400 10.5px ui-monospace, monospace; fill:#64748B;">try_fold</text>
+  <rect x="754" y="979" width="290" height="15" rx="3" fill="#1E293B"/>
+  <rect x="754" y="979" width="142.4" height="15" rx="3" fill="url(#emeraldGrad)"/>
+  <text x="1054" y="991" class="bar-val-hl">45.19 ms</text>
+  <rect x="754" y="999" width="290" height="15" rx="3" fill="#1E293B"/>
+  <rect x="754" y="999" width="275.1" height="15" rx="3" fill="url(#cyanGrad)"/>
+  <text x="1054" y="1011" class="bar-val" style="fill:#38BDF8;">87.26 ms</text>
+  <rect x="632" y="1066" width="510" height="38" rx="8" fill="#0F172A" stroke="#1E293B" stroke-width="1"/>
+  <text x="887" y="1089" text-anchor="middle" style="font: 600 11.5px ui-monospace, SFMono-Regular, monospace; fill:#CBD5E1;">Cold Linux CLI (1M, POSIX_FADV_DONTNEED): Q1-Q10 3.7 - 9.8 ms</text>
+
+  <!-- Footer -->
+  <text x="36" y="1168" class="footer">Reproducible benchmarks: bench/RESULTS_SMOKE.md &amp; bench/RESULTS_SCALE.md | Apache-2.0</text>
+  <text x="1164" y="1168" text-anchor="end" class="footer" style="fill:#34D399;">github.com/fabriziosalmi/log0</text>
+</svg>

@@ -1,0 +1,1198 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use log0_core::fast_json::parse_log_line_auto;
+use log0_core::time::parse_rfc3339_ns;
+use log0_core::types::severity_to_u8;
+use log0_core::{
+    CellValue, CompressionCodec, Database, IngestConfig, QueryOptions, QueryOutput, SegmentBuilder,
+    SegmentReader, compact_segments,
+};
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::net::{TcpListener, UdpSocket};
+use tokio::sync::{mpsc, oneshot};
+
+use crate::peers::{
+    PeerFailure, merge_query_outputs, normalize_peer_addr, prepare_fanout_query, query_peer_http,
+};
+
+pub struct ServeConfig {
+    pub db_dir: PathBuf,
+    pub listen_addr: String,
+    pub syslog_udp: Option<String>,
+    pub flush_secs: u64,
+    pub max_buffer_rows: usize,
+    pub codec: CompressionCodec,
+    pub zstd_level: i32,
+    pub compact_interval_secs: u64,
+    pub compact_min_segments: usize,
+    pub compact_target_rows: usize,
+    pub peers: Vec<String>,
+    pub peer_timeout_ms: u64,
+    pub peer_strict: bool,
+}
+
+struct IngestRow {
+    ts_ns: i64,
+    stream: String,
+    severity: u8,
+    fields: Vec<(String, CellValue)>,
+}
+
+enum FlusherMsg {
+    Batch(Vec<IngestRow>),
+    Flush(oneshot::Sender<Result<usize, String>>),
+    Compact(oneshot::Sender<Result<log0_core::CompactReport, String>>),
+}
+
+struct Metrics {
+    ingested_rows: AtomicU64,
+    ingested_bytes: AtomicU64,
+    flushed_segments: AtomicU64,
+    compactions_total: AtomicU64,
+    queries_total: AtomicU64,
+    blocks_scanned: AtomicU64,
+    blocks_pruned: AtomicU64,
+}
+
+impl Metrics {
+    fn new() -> Self {
+        Self {
+            ingested_rows: AtomicU64::new(0),
+            ingested_bytes: AtomicU64::new(0),
+            flushed_segments: AtomicU64::new(0),
+            compactions_total: AtomicU64::new(0),
+            queries_total: AtomicU64::new(0),
+            blocks_scanned: AtomicU64::new(0),
+            blocks_pruned: AtomicU64::new(0),
+        }
+    }
+}
+
+struct AppState {
+    db: Arc<RwLock<Database>>,
+    tx: mpsc::Sender<FlusherMsg>,
+    metrics: Arc<Metrics>,
+    peers: Vec<String>,
+    peer_timeout: Duration,
+    peer_strict: bool,
+}
+
+fn now_ns() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as i64)
+        .unwrap_or(0)
+}
+
+fn next_seg_index(db_dir: &Path) -> usize {
+    let mut max_idx: Option<usize> = None;
+    if let Ok(entries) = fs::read_dir(db_dir) {
+        for e in entries.flatten() {
+            let s = e.file_name().to_string_lossy().to_string();
+            if let Some(rest) = s.strip_prefix("seg_")
+                && let Ok(idx) = rest.parse::<usize>()
+            {
+                max_idx = Some(max_idx.map_or(idx, |m| m.max(idx)));
+            }
+        }
+    }
+    max_idx.map_or(0, |m| m + 1)
+}
+
+fn flush_builder(
+    builder: SegmentBuilder,
+    db_dir: &Path,
+    seg_idx: &mut usize,
+    db: &Arc<RwLock<Database>>,
+    metrics: &Arc<Metrics>,
+) -> Result<usize, String> {
+    let nrows = builder.len();
+    if nrows == 0 {
+        return Ok(0);
+    }
+    let idx = *seg_idx;
+    *seg_idx += 1;
+    let tmp_dir = db_dir.join(format!("tmp_seg_{idx:06}"));
+    let final_dir = db_dir.join(format!("seg_{idx:06}"));
+
+    builder
+        .flush(&tmp_dir)
+        .map_err(|e| format!("segment flush failed: {e}"))?;
+    fs::rename(&tmp_dir, &final_dir).map_err(|e| format!("segment rename failed: {e}"))?;
+    let reader =
+        SegmentReader::open(&final_dir).map_err(|e| format!("segment open failed: {e}"))?;
+    {
+        let mut guard = db
+            .write()
+            .map_err(|_| "db write lock poisoned".to_string())?;
+        guard.segments.push(reader);
+    }
+    metrics.flushed_segments.fetch_add(1, Ordering::Relaxed);
+    Ok(nrows)
+}
+
+fn run_compaction_and_reload(
+    db_dir: &Path,
+    db: &Arc<RwLock<Database>>,
+    metrics: &Arc<Metrics>,
+    target_rows: usize,
+    codec: CompressionCodec,
+    zstd_level: i32,
+) -> Result<log0_core::CompactReport, String> {
+    let cfg = IngestConfig {
+        max_segment_rows: target_rows,
+        block_rows: 65_536,
+        codec,
+        zstd_level,
+        max_columns: 256,
+    };
+    let rep =
+        compact_segments(db_dir, target_rows, &cfg).map_err(|e| format!("compact failed: {e}"))?;
+    let reloaded = Database::open(db_dir).map_err(|e| format!("db reload failed: {e}"))?;
+    {
+        let mut guard = db
+            .write()
+            .map_err(|_| "db write lock poisoned".to_string())?;
+        *guard = reloaded;
+    }
+    if rep.segments_after < rep.segments_before {
+        metrics.compactions_total.fetch_add(1, Ordering::Relaxed);
+    }
+    Ok(rep)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_flusher(
+    mut rx: mpsc::Receiver<FlusherMsg>,
+    db_dir: PathBuf,
+    db: Arc<RwLock<Database>>,
+    metrics: Arc<Metrics>,
+    max_buffer_rows: usize,
+    flush_secs: u64,
+    codec: CompressionCodec,
+    zstd_level: i32,
+    compact_interval_secs: u64,
+    compact_min_segments: usize,
+    compact_target_rows: usize,
+) {
+    let mut seg_idx = next_seg_index(&db_dir);
+    let mut builder = SegmentBuilder::new(max_buffer_rows, 65_536, codec, zstd_level, 256);
+    let mut ticker = tokio::time::interval(Duration::from_secs(flush_secs.max(1)));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    let compact_enabled = compact_interval_secs > 0;
+    let mut compact_ticker =
+        tokio::time::interval(Duration::from_secs(compact_interval_secs.max(1)));
+    compact_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Skip immediate first tick at t=0
+    compact_ticker.tick().await;
+
+    loop {
+        tokio::select! {
+            msg = rx.recv() => {
+                match msg {
+                    Some(FlusherMsg::Batch(rows)) => {
+                        for row in rows {
+                            builder.push_row(row.ts_ns, &row.stream, row.severity, row.fields);
+                            if builder.len() >= max_buffer_rows {
+                                let to_flush = std::mem::replace(
+                                    &mut builder,
+                                    SegmentBuilder::new(max_buffer_rows, 65_536, codec, zstd_level, 256),
+                                );
+                                if let Err(e) = flush_builder(to_flush, &db_dir, &mut seg_idx, &db, &metrics) {
+                                    eprintln!("[log0 serve] flush error: {e}");
+                                }
+                            }
+                        }
+                    }
+                    Some(FlusherMsg::Flush(reply)) => {
+                        let res = if builder.is_empty() {
+                            Ok(0)
+                        } else {
+                            let to_flush = std::mem::replace(
+                                &mut builder,
+                                SegmentBuilder::new(max_buffer_rows, 65_536, codec, zstd_level, 256),
+                            );
+                            flush_builder(to_flush, &db_dir, &mut seg_idx, &db, &metrics)
+                        };
+                        let _ = reply.send(res);
+                    }
+                    Some(FlusherMsg::Compact(reply)) => {
+                        if !builder.is_empty() {
+                            let to_flush = std::mem::replace(
+                                &mut builder,
+                                SegmentBuilder::new(max_buffer_rows, 65_536, codec, zstd_level, 256),
+                            );
+                            let _ = flush_builder(to_flush, &db_dir, &mut seg_idx, &db, &metrics);
+                        }
+                        let res = run_compaction_and_reload(
+                            &db_dir,
+                            &db,
+                            &metrics,
+                            compact_target_rows,
+                            codec,
+                            zstd_level,
+                        );
+                        seg_idx = next_seg_index(&db_dir);
+                        let _ = reply.send(res);
+                    }
+                    None => {
+                        if !builder.is_empty() {
+                            let _ = flush_builder(builder, &db_dir, &mut seg_idx, &db, &metrics);
+                        }
+                        break;
+                    }
+                }
+            }
+            _ = ticker.tick() => {
+                if !builder.is_empty() {
+                    let to_flush = std::mem::replace(
+                        &mut builder,
+                        SegmentBuilder::new(max_buffer_rows, 65_536, codec, zstd_level, 256),
+                    );
+                    if let Err(e) = flush_builder(to_flush, &db_dir, &mut seg_idx, &db, &metrics) {
+                        eprintln!("[log0 serve] periodic flush error: {e}");
+                    }
+                }
+            }
+            _ = compact_ticker.tick(), if compact_enabled => {
+                let seg_count = db.read().map(|d| d.segments.len()).unwrap_or(0);
+                if seg_count >= compact_min_segments {
+                    if let Err(e) = run_compaction_and_reload(
+                        &db_dir,
+                        &db,
+                        &metrics,
+                        compact_target_rows,
+                        codec,
+                        zstd_level,
+                    ) {
+                        eprintln!("[log0 serve] auto-compact error: {e}");
+                    } else {
+                        seg_idx = next_seg_index(&db_dir);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HTTP Handlers
+// ---------------------------------------------------------------------------
+
+async fn health() -> &'static str {
+    "ok\n"
+}
+
+async fn metrics_handler(State(state): State<Arc<AppState>>) -> String {
+    let segs = state.db.read().map(|d| d.segments.len()).unwrap_or(0);
+    format!(
+        "# TYPE log0_ingested_rows_total counter\n\
+         log0_ingested_rows_total {}\n\
+         # TYPE log0_ingested_bytes_total counter\n\
+         log0_ingested_bytes_total {}\n\
+         # TYPE log0_flushed_segments_total counter\n\
+         log0_flushed_segments_total {}\n\
+         # TYPE log0_compactions_total counter\n\
+         log0_compactions_total {}\n\
+         # TYPE log0_segments_active gauge\n\
+         log0_segments_active {}\n\
+         # TYPE log0_queries_total counter\n\
+         log0_queries_total {}\n\
+         # TYPE log0_query_blocks_scanned_total counter\n\
+         log0_query_blocks_scanned_total {}\n\
+         # TYPE log0_query_blocks_pruned_total counter\n\
+         log0_query_blocks_pruned_total {}\n",
+        state.metrics.ingested_rows.load(Ordering::Relaxed),
+        state.metrics.ingested_bytes.load(Ordering::Relaxed),
+        state.metrics.flushed_segments.load(Ordering::Relaxed),
+        state.metrics.compactions_total.load(Ordering::Relaxed),
+        segs,
+        state.metrics.queries_total.load(Ordering::Relaxed),
+        state.metrics.blocks_scanned.load(Ordering::Relaxed),
+        state.metrics.blocks_pruned.load(Ordering::Relaxed),
+    )
+}
+
+/// Transparently decompresses `Content-Encoding: gzip` or `zstd` HTTP request bodies.
+fn decode_http_body(headers: &HeaderMap, body: Bytes) -> Result<Vec<u8>, (StatusCode, String)> {
+    let enc = headers
+        .get(header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_ascii_lowercase());
+    match enc.as_deref() {
+        Some("gzip") => {
+            let mut dec = flate2::read::MultiGzDecoder::new(body.as_ref());
+            let mut out = Vec::with_capacity(body.len() * 4);
+            dec.read_to_end(&mut out)
+                .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid gzip body: {e}")))?;
+            Ok(out)
+        }
+        Some("zstd") => {
+            let mut dec = zstd::stream::read::Decoder::new(body.as_ref())
+                .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid zstd body: {e}")))?;
+            let mut out = Vec::with_capacity(body.len() * 4);
+            dec.read_to_end(&mut out)
+                .map_err(|e| (StatusCode::BAD_REQUEST, format!("zstd decode failed: {e}")))?;
+            Ok(out)
+        }
+        _ => Ok(body.to_vec()),
+    }
+}
+
+async fn insert_ndjson_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<(StatusCode, String), (StatusCode, String)> {
+    let decoded = decode_http_body(&headers, body)?;
+    let byte_len = decoded.len() as u64;
+    let rows = tokio::task::spawn_blocking(move || -> Result<Vec<IngestRow>, String> {
+        let text = std::str::from_utf8(&decoded).map_err(|e| format!("invalid utf8: {e}"))?;
+        let lines: Vec<&str> = text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        lines
+            .par_iter()
+            .map(|line| {
+                let p = parse_log_line_auto(line).map_err(|e| e.to_string())?;
+                Ok(IngestRow {
+                    ts_ns: p.ts_ns,
+                    stream: p.stream,
+                    severity: p.severity,
+                    fields: p.fields,
+                })
+            })
+            .collect()
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+
+    let count = rows.len() as u64;
+    state.tx.send(FlusherMsg::Batch(rows)).await.map_err(|_| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "ingest channel closed".into(),
+        )
+    })?;
+    state
+        .metrics
+        .ingested_rows
+        .fetch_add(count, Ordering::Relaxed);
+    state
+        .metrics
+        .ingested_bytes
+        .fetch_add(byte_len, Ordering::Relaxed);
+    Ok((StatusCode::OK, format!("{{\"ingested\":{count}}}\n")))
+}
+
+/// Elasticsearch / OpenSearch Bulk API shim (`POST /_bulk`) for Filebeat, Logstash, Vector.
+async fn elastic_bulk_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<(StatusCode, String), (StatusCode, String)> {
+    let t0 = Instant::now();
+    let decoded = decode_http_body(&headers, body)?;
+    let byte_len = decoded.len() as u64;
+    let rows = tokio::task::spawn_blocking(move || -> Result<Vec<IngestRow>, String> {
+        let text = std::str::from_utf8(&decoded).map_err(|e| format!("invalid utf8: {e}"))?;
+        let lines: Vec<&str> = text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        let mut doc_lines = Vec::with_capacity(lines.len() / 2 + 1);
+        let mut i = 0;
+        while i < lines.len() {
+            let line = lines[i];
+            if (line.starts_with(r#"{"index""#) || line.starts_with(r#"{"create""#))
+                && i + 1 < lines.len()
+            {
+                doc_lines.push(lines[i + 1]);
+                i += 2;
+            } else {
+                doc_lines.push(line);
+                i += 1;
+            }
+        }
+        doc_lines
+            .par_iter()
+            .map(|line| {
+                let p = parse_log_line_auto(line).map_err(|e| e.to_string())?;
+                Ok(IngestRow {
+                    ts_ns: p.ts_ns,
+                    stream: p.stream,
+                    severity: p.severity,
+                    fields: p.fields,
+                })
+            })
+            .collect()
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+
+    let count = rows.len() as u64;
+    state.tx.send(FlusherMsg::Batch(rows)).await.map_err(|_| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "ingest channel closed".into(),
+        )
+    })?;
+    state
+        .metrics
+        .ingested_rows
+        .fetch_add(count, Ordering::Relaxed);
+    state
+        .metrics
+        .ingested_bytes
+        .fetch_add(byte_len, Ordering::Relaxed);
+    let took_ms = t0.elapsed().as_millis();
+    Ok((
+        StatusCode::OK,
+        format!("{{\"took\":{took_ms},\"errors\":false,\"ingested\":{count},\"items\":[]}}\n"),
+    ))
+}
+
+#[derive(Deserialize)]
+struct LokiPushRequest {
+    streams: Vec<LokiStream>,
+}
+
+#[derive(Deserialize)]
+struct LokiStream {
+    stream: std::collections::BTreeMap<String, String>,
+    values: Vec<[String; 2]>,
+}
+
+/// Loki-compatible push API (`/loki/api/v1/push`) for Vector, Alloy, Promtail, Fluent Bit.
+async fn loki_push_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let decoded = decode_http_body(&headers, body)?;
+    let byte_len = decoded.len() as u64;
+    let payload: LokiPushRequest = serde_json::from_slice(&decoded)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid Loki JSON: {e}")))?;
+
+    let mut rows = Vec::new();
+    for s in payload.streams {
+        let stream_name = s
+            .stream
+            .get("service")
+            .or_else(|| s.stream.get("job"))
+            .or_else(|| s.stream.get("app"))
+            .cloned()
+            .unwrap_or_else(|| "loki".to_string());
+        let default_sev = s
+            .stream
+            .get("level")
+            .map(|l| severity_to_u8(&l.to_ascii_lowercase()))
+            .unwrap_or_else(|| severity_to_u8("info"));
+
+        for [ts_str, line] in s.values {
+            let ts_ns = ts_str.parse::<i64>().unwrap_or_else(|_| now_ns());
+            let mut fields = Vec::with_capacity(s.stream.len() + 1);
+            for (k, v) in &s.stream {
+                fields.push((k.clone(), CellValue::Str(v.clone())));
+            }
+            fields.push(("msg".to_string(), CellValue::Str(line)));
+            rows.push(IngestRow {
+                ts_ns,
+                stream: stream_name.clone(),
+                severity: default_sev,
+                fields,
+            });
+        }
+    }
+
+    let count = rows.len() as u64;
+    state.tx.send(FlusherMsg::Batch(rows)).await.map_err(|_| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "ingest channel closed".into(),
+        )
+    })?;
+    state
+        .metrics
+        .ingested_rows
+        .fetch_add(count, Ordering::Relaxed);
+    state
+        .metrics
+        .ingested_bytes
+        .fetch_add(byte_len, Ordering::Relaxed);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// OTLP/HTTP JSON logs receiver (`/v1/logs`).
+async fn otlp_logs_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<(StatusCode, String), (StatusCode, String)> {
+    let decoded = decode_http_body(&headers, body)?;
+    let byte_len = decoded.len() as u64;
+    let root: Value = serde_json::from_slice(&decoded)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid OTLP JSON: {e}")))?;
+
+    let mut rows = Vec::new();
+    if let Some(res_logs) = root.get("resourceLogs").and_then(Value::as_array) {
+        for rl in res_logs {
+            let mut service = "otlp".to_string();
+            if let Some(attrs) = rl
+                .get("resource")
+                .and_then(|r| r.get("attributes"))
+                .and_then(Value::as_array)
+            {
+                for a in attrs {
+                    if a.get("key").and_then(Value::as_str) == Some("service.name")
+                        && let Some(sv) = a
+                            .get("value")
+                            .and_then(|v| v.get("stringValue"))
+                            .and_then(Value::as_str)
+                    {
+                        service = sv.to_string();
+                    }
+                }
+            }
+
+            if let Some(scope_logs) = rl.get("scopeLogs").and_then(Value::as_array) {
+                for sl in scope_logs {
+                    if let Some(records) = sl.get("logRecords").and_then(Value::as_array) {
+                        for rec in records {
+                            let ts_ns = rec
+                                .get("timeUnixNano")
+                                .and_then(|v| {
+                                    v.as_str()
+                                        .and_then(|s| s.parse::<i64>().ok())
+                                        .or_else(|| v.as_i64())
+                                })
+                                .unwrap_or_else(now_ns);
+                            let sev = rec
+                                .get("severityText")
+                                .and_then(Value::as_str)
+                                .map(|s| severity_to_u8(&s.to_ascii_lowercase()))
+                                .unwrap_or_else(|| severity_to_u8("info"));
+                            let msg = rec
+                                .get("body")
+                                .and_then(|b| b.get("stringValue"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+
+                            let mut fields = vec![("msg".to_string(), CellValue::Str(msg))];
+                            if let Some(tid) = rec.get("traceId").and_then(Value::as_str)
+                                && !tid.is_empty()
+                            {
+                                fields.push(("trace_id".into(), CellValue::Str(tid.into())));
+                            }
+                            if let Some(attrs) = rec.get("attributes").and_then(Value::as_array) {
+                                for a in attrs {
+                                    if let (Some(k), Some(vobj)) =
+                                        (a.get("key").and_then(Value::as_str), a.get("value"))
+                                    {
+                                        if let Some(sv) =
+                                            vobj.get("stringValue").and_then(Value::as_str)
+                                        {
+                                            fields.push((k.into(), CellValue::Str(sv.into())));
+                                        } else if let Some(iv) =
+                                            vobj.get("intValue").and_then(|x| {
+                                                x.as_i64().or_else(|| {
+                                                    x.as_str().and_then(|s| s.parse().ok())
+                                                })
+                                            })
+                                        {
+                                            fields.push((k.into(), CellValue::Int64(iv)));
+                                        } else if let Some(bv) =
+                                            vobj.get("boolValue").and_then(Value::as_bool)
+                                        {
+                                            fields.push((k.into(), CellValue::Bool(bv)));
+                                        }
+                                    }
+                                }
+                            }
+                            rows.push(IngestRow {
+                                ts_ns,
+                                stream: service.clone(),
+                                severity: sev,
+                                fields,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let count = rows.len() as u64;
+    state.tx.send(FlusherMsg::Batch(rows)).await.map_err(|_| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "ingest channel closed".into(),
+        )
+    })?;
+    state
+        .metrics
+        .ingested_rows
+        .fetch_add(count, Ordering::Relaxed);
+    state
+        .metrics
+        .ingested_bytes
+        .fetch_add(byte_len, Ordering::Relaxed);
+    Ok((StatusCode::OK, "{}\n".into()))
+}
+
+async fn flush_handler(
+    State(state): State<Arc<AppState>>,
+) -> Result<(StatusCode, String), (StatusCode, String)> {
+    let (reply_tx, reply_rx) = oneshot::channel();
+    state
+        .tx
+        .send(FlusherMsg::Flush(reply_tx))
+        .await
+        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "flusher closed".into()))?;
+    let flushed = reply_rx
+        .await
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "flusher dropped".into()))?
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok((StatusCode::OK, format!("{{\"flushed_rows\":{flushed}}}\n")))
+}
+
+async fn compact_handler(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<log0_core::CompactReport>, (StatusCode, String)> {
+    let (reply_tx, reply_rx) = oneshot::channel();
+    state
+        .tx
+        .send(FlusherMsg::Compact(reply_tx))
+        .await
+        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "flusher closed".into()))?;
+    let rep = reply_rx
+        .await
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "flusher dropped".into()))?
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok(Json(rep))
+}
+
+#[derive(Deserialize)]
+struct QueryParams {
+    q: String,
+}
+
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+#[derive(Serialize)]
+struct QueryHttpResponse {
+    output: log0_core::QueryOutput,
+    blocks_total: u64,
+    blocks_scanned: u64,
+    chunks_decompressed: u64,
+    bytes_read: u64,
+    query_ms: f64,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    peers_queried: usize,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    peers_succeeded: usize,
+    #[serde(skip_serializing_if = "is_false")]
+    partial: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    failed_peers: Vec<PeerFailure>,
+}
+
+fn is_local_only(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-log0-local-only")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+async fn query_get_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<QueryParams>,
+) -> Result<Json<QueryHttpResponse>, (StatusCode, String)> {
+    run_query_async(state, params.q, is_local_only(&headers)).await
+}
+
+async fn query_post_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<QueryHttpResponse>, (StatusCode, String)> {
+    let text = std::str::from_utf8(&body)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid utf8: {e}")))?
+        .trim()
+        .to_string();
+    let q = if text.starts_with('{') {
+        let p: QueryParams = serde_json::from_str(&text)
+            .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid query JSON: {e}")))?;
+        p.q
+    } else {
+        text
+    };
+    run_query_async(state, q, is_local_only(&headers)).await
+}
+
+async fn run_query_async(
+    state: Arc<AppState>,
+    q: String,
+    local_only: bool,
+) -> Result<Json<QueryHttpResponse>, (StatusCode, String)> {
+    let t_total = Instant::now();
+    let do_fanout = !local_only && !state.peers.is_empty();
+    let (exec_q, topk_limit, rows_limit) = if do_fanout {
+        prepare_fanout_query(&q)
+    } else {
+        (q.clone(), None, None)
+    };
+
+    // Launch peer fan-out tasks concurrently with local execution.
+    let mut peer_handles = Vec::new();
+    if do_fanout {
+        for peer in &state.peers {
+            let peer_addr = peer.clone();
+            let peer_q = exec_q.clone();
+            let timeout = state.peer_timeout;
+            peer_handles.push((
+                peer_addr.clone(),
+                tokio::spawn(async move { query_peer_http(&peer_addr, &peer_q, timeout).await }),
+            ));
+        }
+    }
+
+    let db = state.db.clone();
+    let metrics = state.metrics.clone();
+    let local_q = exec_q;
+    let mut res = tokio::task::spawn_blocking(move || {
+        let guard = db
+            .read()
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "db lock poisoned".into()))?;
+        let t0 = Instant::now();
+        let (output, stats) = guard
+            .execute_query(&local_q, QueryOptions::default())
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+        let query_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        metrics.queries_total.fetch_add(1, Ordering::Relaxed);
+        metrics
+            .blocks_scanned
+            .fetch_add(stats.blocks_scanned, Ordering::Relaxed);
+        metrics.blocks_pruned.fetch_add(
+            stats.blocks_total.saturating_sub(stats.blocks_scanned),
+            Ordering::Relaxed,
+        );
+        Ok(QueryHttpResponse {
+            output,
+            blocks_total: stats.blocks_total,
+            blocks_scanned: stats.blocks_scanned,
+            chunks_decompressed: stats.chunks_decompressed,
+            bytes_read: stats.bytes_read,
+            query_ms,
+            peers_queried: 0,
+            peers_succeeded: 0,
+            partial: false,
+            failed_peers: Vec::new(),
+        })
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+
+    if do_fanout {
+        let peers_queried = peer_handles.len();
+        let mut remote_outputs = Vec::with_capacity(peers_queried);
+        let mut failed_peers = Vec::new();
+        for (peer_addr, handle) in peer_handles {
+            match handle.await {
+                Ok(Ok(pr)) => {
+                    res.blocks_total = res.blocks_total.saturating_add(pr.blocks_total);
+                    res.blocks_scanned = res.blocks_scanned.saturating_add(pr.blocks_scanned);
+                    res.chunks_decompressed = res
+                        .chunks_decompressed
+                        .saturating_add(pr.chunks_decompressed);
+                    res.bytes_read = res.bytes_read.saturating_add(pr.bytes_read);
+                    remote_outputs.push(pr.output);
+                }
+                Ok(Err(err)) => {
+                    failed_peers.push(PeerFailure {
+                        peer: peer_addr,
+                        error: err,
+                    });
+                }
+                Err(join_err) => {
+                    failed_peers.push(PeerFailure {
+                        peer: peer_addr,
+                        error: format!("peer task panicked: {join_err}"),
+                    });
+                }
+            }
+        }
+
+        if state.peer_strict && !failed_peers.is_empty() {
+            let detail = serde_json::to_string(&failed_peers).unwrap_or_default();
+            return Err((
+                StatusCode::BAD_GATEWAY,
+                format!("federated query failed in strict mode: {detail}"),
+            ));
+        }
+
+        let peers_succeeded = remote_outputs.len();
+        res.output = merge_query_outputs(res.output, remote_outputs, topk_limit, rows_limit)
+            .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
+        res.peers_queried = peers_queried;
+        res.peers_succeeded = peers_succeeded;
+        res.partial = !failed_peers.is_empty();
+        res.failed_peers = failed_peers;
+        res.query_ms = t_total.elapsed().as_secs_f64() * 1000.0;
+    }
+
+    Ok(Json(res))
+}
+
+// ---------------------------------------------------------------------------
+// Grafana-compatible Loki Query API (`/loki/api/v1/labels`, `/label/{name}/values`, `/query_range`)
+// ---------------------------------------------------------------------------
+
+async fn loki_labels_handler(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let guard = state
+        .db
+        .read()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "db lock poisoned".into()))?;
+    let mut labels = BTreeSet::new();
+    labels.insert("stream".to_string());
+    labels.insert("severity".to_string());
+    for seg in &guard.segments {
+        for col in &seg.manifest.columns {
+            labels.insert(col.name.clone());
+        }
+    }
+    let data: Vec<String> = labels.into_iter().collect();
+    Ok(Json(
+        serde_json::json!({ "status": "success", "data": data }),
+    ))
+}
+
+async fn loki_label_values_handler(
+    State(state): State<Arc<AppState>>,
+    AxumPath(name): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let guard = state
+        .db
+        .read()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "db lock poisoned".into()))?;
+    let mut vals = BTreeSet::new();
+    if name == "stream" {
+        for seg in &guard.segments {
+            for s in &seg.manifest.streams {
+                vals.insert(s.clone());
+            }
+        }
+    } else if name == "severity" {
+        for s in ["trace", "debug", "info", "warn", "error", "fatal"] {
+            vals.insert(s.to_string());
+        }
+    }
+    let data: Vec<String> = vals.into_iter().collect();
+    Ok(Json(
+        serde_json::json!({ "status": "success", "data": data }),
+    ))
+}
+
+#[derive(Deserialize)]
+struct LokiRangeParams {
+    query: String,
+    start: Option<String>,
+    end: Option<String>,
+    limit: Option<usize>,
+}
+
+/// Translates basic Grafana LogQL (`{stream="x", severity="error"} |= "timeout"`) into a `log0` pipe query.
+fn translate_logql_to_log0(
+    logql: &str,
+    start: Option<&str>,
+    end: Option<&str>,
+    limit: usize,
+) -> String {
+    let mut filters = Vec::new();
+    let trimmed = logql.trim();
+    if trimmed.starts_with('{')
+        && let Some(close) = trimmed.find('}')
+    {
+        let selector = &trimmed[1..close];
+        for part in selector.split(',') {
+            let p = part.trim();
+            if p.is_empty() {
+                continue;
+            }
+            if let Some((k, v)) = p.split_once('=') {
+                let key = k.trim();
+                let val = v.trim().trim_matches('"');
+                if !val.is_empty() && val != ".+" && val != ".*" {
+                    filters.push(format!("{key}=\"{val}\""));
+                }
+            }
+        }
+        let rest = trimmed[close + 1..].trim();
+        for seg in rest.split("|=") {
+            let s = seg.trim();
+            if s.starts_with('"') && s.ends_with('"') && s.len() >= 2 {
+                filters.push(format!("msg~{s}"));
+            }
+        }
+    } else if !trimmed.is_empty() && trimmed != "*" {
+        filters.push(trimmed.to_string());
+    }
+
+    if let Some(s) = start
+        && let Ok(ns) = s.parse::<i64>()
+    {
+        filters.push(format!("ts>={ns}"));
+    }
+    if let Some(e) = end
+        && let Ok(ns) = e.parse::<i64>()
+    {
+        filters.push(format!("ts<{ns}"));
+    }
+
+    let lhs = if filters.is_empty() {
+        "*".to_string()
+    } else {
+        filters.join(" ")
+    };
+    format!("{lhs} | limit {limit}")
+}
+
+async fn loki_query_range_handler(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<LokiRangeParams>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let limit = params.limit.unwrap_or(100).min(5_000);
+    let log0_q = translate_logql_to_log0(
+        &params.query,
+        params.start.as_deref(),
+        params.end.as_deref(),
+        limit,
+    );
+    let db = state.db.clone();
+    let metrics = state.metrics.clone();
+
+    let streams_json =
+        tokio::task::spawn_blocking(move || -> Result<Vec<Value>, (StatusCode, String)> {
+            let guard = db
+                .read()
+                .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "db lock poisoned".into()))?;
+            let (output, stats) = guard
+                .execute_query(&log0_q, QueryOptions::default())
+                .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+            metrics.queries_total.fetch_add(1, Ordering::Relaxed);
+            metrics
+                .blocks_scanned
+                .fetch_add(stats.blocks_scanned, Ordering::Relaxed);
+
+            let mut grouped: BTreeMap<String, Vec<[String; 2]>> = BTreeMap::new();
+            if let QueryOutput::Rows { rows } = output {
+                for row in rows {
+                    let stream = row
+                        .get("stream")
+                        .and_then(Value::as_str)
+                        .unwrap_or("default")
+                        .to_string();
+                    let ts_ns = row
+                        .get("ts")
+                        .and_then(Value::as_str)
+                        .and_then(parse_rfc3339_ns)
+                        .unwrap_or(0);
+                    let line = row
+                        .get("msg")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| row.to_string());
+                    grouped
+                        .entry(stream)
+                        .or_default()
+                        .push([ts_ns.to_string(), line]);
+                }
+            }
+            let result: Vec<Value> = grouped
+                .into_iter()
+                .map(|(stream, values)| {
+                    serde_json::json!({
+                        "stream": { "stream": stream },
+                        "values": values
+                    })
+                })
+                .collect();
+            Ok(result)
+        })
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+
+    Ok(Json(serde_json::json!({
+        "status": "success",
+        "data": {
+            "resultType": "streams",
+            "result": streams_json
+        }
+    })))
+}
+
+fn parse_syslog_line(raw: &str) -> IngestRow {
+    let mut severity = severity_to_u8("info");
+    let mut rest = raw.trim();
+    if let Some(after_lt) = rest.strip_prefix('<')
+        && let Some((pri_s, after_gt)) = after_lt.split_once('>')
+    {
+        if let Ok(pri) = pri_s.parse::<u8>() {
+            let sev_code = pri & 0x07;
+            severity = match sev_code {
+                0..=2 => severity_to_u8("fatal"),
+                3 => severity_to_u8("error"),
+                4 => severity_to_u8("warn"),
+                5..=6 => severity_to_u8("info"),
+                _ => severity_to_u8("debug"),
+            };
+        }
+        rest = after_gt.trim();
+    }
+    IngestRow {
+        ts_ns: now_ns(),
+        stream: "syslog/udp".to_string(),
+        severity,
+        fields: vec![("msg".to_string(), CellValue::Str(rest.to_string()))],
+    }
+}
+
+pub fn run_serve(cfg: ServeConfig) -> Result<(), Box<dyn std::error::Error>> {
+    fs::create_dir_all(&cfg.db_dir)?;
+    let initial_db = Database::open(&cfg.db_dir)?;
+    let db = Arc::new(RwLock::new(initial_db));
+    let metrics = Arc::new(Metrics::new());
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+
+    rt.block_on(async move {
+        let (tx, rx) = mpsc::channel::<FlusherMsg>(64);
+        let flusher_handle = tokio::spawn(run_flusher(
+            rx,
+            cfg.db_dir.clone(),
+            db.clone(),
+            metrics.clone(),
+            cfg.max_buffer_rows,
+            cfg.flush_secs,
+            cfg.codec,
+            cfg.zstd_level,
+            cfg.compact_interval_secs,
+            cfg.compact_min_segments,
+            cfg.compact_target_rows,
+        ));
+
+        if let Some(udp_addr) = cfg.syslog_udp {
+            let sock = UdpSocket::bind(&udp_addr).await?;
+            let udp_tx = tx.clone();
+            let udp_metrics = metrics.clone();
+            println!("[log0 serve] syslog UDP listening on {udp_addr}");
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 65_535];
+                while let Ok((n, _peer)) = sock.recv_from(&mut buf).await {
+                    if let Ok(text) = std::str::from_utf8(&buf[..n]) {
+                        let rows: Vec<IngestRow> = text
+                            .lines()
+                            .filter(|l| !l.trim().is_empty())
+                            .map(parse_syslog_line)
+                            .collect();
+                        let cnt = rows.len() as u64;
+                        if cnt > 0 && udp_tx.send(FlusherMsg::Batch(rows)).await.is_ok() {
+                            udp_metrics.ingested_rows.fetch_add(cnt, Ordering::Relaxed);
+                            udp_metrics
+                                .ingested_bytes
+                                .fetch_add(n as u64, Ordering::Relaxed);
+                        }
+                    }
+                }
+            });
+        }
+
+        let peers: Vec<String> = cfg
+            .peers
+            .into_iter()
+            .map(|p| normalize_peer_addr(&p))
+            .filter(|p| !p.is_empty())
+            .collect();
+        let peers_display = if peers.is_empty() {
+            "none".to_string()
+        } else {
+            peers.join(",")
+        };
+        let state = Arc::new(AppState {
+            db,
+            tx: tx.clone(),
+            metrics,
+            peers,
+            peer_timeout: Duration::from_millis(cfg.peer_timeout_ms),
+            peer_strict: cfg.peer_strict,
+        });
+
+        let app = Router::new()
+            .route("/health", get(health))
+            .route("/metrics", get(metrics_handler))
+            .route("/insert/ndjson", post(insert_ndjson_handler))
+            .route("/_bulk", post(elastic_bulk_handler))
+            .route("/loki/api/v1/push", post(loki_push_handler))
+            .route("/loki/api/v1/labels", get(loki_labels_handler))
+            .route(
+                "/loki/api/v1/label/{name}/values",
+                get(loki_label_values_handler),
+            )
+            .route("/loki/api/v1/query_range", get(loki_query_range_handler))
+            .route("/v1/logs", post(otlp_logs_handler))
+            .route("/internal/flush", post(flush_handler))
+            .route("/internal/compact", post(compact_handler))
+            .route("/query", get(query_get_handler).post(query_post_handler))
+            .layer(DefaultBodyLimit::max(32 * 1024 * 1024))
+            .with_state(state);
+
+        let listener = TcpListener::bind(&cfg.listen_addr).await?;
+        println!(
+            "[log0 serve] HTTP listening on {} | db={} | peers={}",
+            cfg.listen_addr,
+            cfg.db_dir.display(),
+            peers_display
+        );
+
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = tokio::signal::ctrl_c().await;
+            })
+            .await?;
+
+        drop(tx);
+        let _ = flusher_handle.await;
+        Ok::<(), Box<dyn std::error::Error>>(())
+    })
+}

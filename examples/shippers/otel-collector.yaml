@@ -1,0 +1,27 @@
+# OpenTelemetry Collector drop-in recipe for log0 (/v1/logs OTLP/HTTP JSON)
+
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  batch:
+    send_batch_size: 4096
+    timeout: 2s
+
+exporters:
+  otlphttp/log0:
+    logs_endpoint: http://127.0.0.1:9420/v1/logs
+    encoding: json
+    compression: gzip
+
+service:
+  pipelines:
+    logs:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [otlphttp/log0]

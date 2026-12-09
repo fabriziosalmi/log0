@@ -1,0 +1,11 @@
+.git
+.github
+target
+bench
+ROADMAP.md
+*.l0b
+*.l0i
+*.ndjson
+*.zst
+*.gz
+.DS_Store

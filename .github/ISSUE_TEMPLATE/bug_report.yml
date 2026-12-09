@@ -1,0 +1,25 @@
+name: Bug Report
+description: Report a reproducible bug or correctness issue in log0
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Description
+      description: Clear description of the bug and expected behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      description: Exact command, sample log line (sanitized), and query.
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Environment
+      placeholder: "log0 v1.0.0, Ubuntu 24.04 x86_64 / macOS arm64"
+    validations:
+      required: true

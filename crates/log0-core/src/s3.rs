@@ -1,0 +1,413 @@
+use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use hmac::{Hmac, Mac};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::segment::SegmentError;
+
+type HmacSha256 = Hmac<Sha256>;
+
+/// On-disk pointer file (`remote.json`) stored in a segment directory once
+/// `data.l0b` has been offloaded to S3. Credentials are NEVER stored here;
+/// they are resolved at runtime from environment variables.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RemoteSegmentPointer {
+    pub endpoint: String,
+    pub region: String,
+    pub bucket: String,
+    pub key: String,
+    pub data_bytes: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct S3Credentials {
+    pub access_key_id: String,
+    pub secret_access_key: String,
+}
+
+impl S3Credentials {
+    pub fn from_env() -> Result<Self, SegmentError> {
+        let access_key_id = std::env::var("LOG0_S3_ACCESS_KEY_ID")
+            .or_else(|_| std::env::var("AWS_ACCESS_KEY_ID"))
+            .map_err(|_| {
+                SegmentError::Invalid(
+                    "missing S3 access key (set LOG0_S3_ACCESS_KEY_ID or AWS_ACCESS_KEY_ID)".into(),
+                )
+            })?;
+        let secret_access_key = std::env::var("LOG0_S3_SECRET_ACCESS_KEY")
+            .or_else(|_| std::env::var("AWS_SECRET_ACCESS_KEY"))
+            .map_err(|_| {
+                SegmentError::Invalid(
+                    "missing S3 secret key (set LOG0_S3_SECRET_ACCESS_KEY or AWS_SECRET_ACCESS_KEY)"
+                        .into(),
+                )
+            })?;
+        Ok(Self {
+            access_key_id,
+            secret_access_key,
+        })
+    }
+}
+
+/// Thread-safe handle for reading byte ranges of an offloaded `data.l0b` from S3.
+#[derive(Debug)]
+pub struct S3ObjectHandle {
+    pub pointer: RemoteSegmentPointer,
+    pub host_port: String,
+    pub range_requests: AtomicU64,
+    pub range_bytes: AtomicU64,
+}
+
+impl S3ObjectHandle {
+    pub fn new(pointer: RemoteSegmentPointer) -> Result<Self, SegmentError> {
+        let host_port = parse_http_host_port(&pointer.endpoint)?;
+        Ok(Self {
+            pointer,
+            host_port,
+            range_requests: AtomicU64::new(0),
+            range_bytes: AtomicU64::new(0),
+        })
+    }
+
+    pub fn get_range(&self, start: u64, len: u64) -> Result<Vec<u8>, SegmentError> {
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let end_inclusive = start
+            .checked_add(len)
+            .and_then(|v| v.checked_sub(1))
+            .ok_or_else(|| SegmentError::Invalid("S3 range overflow".into()))?;
+        let creds = S3Credentials::from_env()?;
+        let path = format!(
+            "/{}/{}",
+            self.pointer.bucket.trim_matches('/'),
+            self.pointer.key.trim_start_matches('/')
+        );
+        let range_hdr = format!("bytes={start}-{end_inclusive}");
+        let body = s3_http_request(
+            &self.host_port,
+            &self.pointer.region,
+            &creds,
+            "GET",
+            &path,
+            Some(&range_hdr),
+            &[],
+        )?;
+        if body.len() as u64 != len {
+            return Err(SegmentError::Invalid(format!(
+                "S3 range length mismatch: expected {len} bytes, got {}",
+                body.len()
+            )));
+        }
+        self.range_requests.fetch_add(1, Ordering::Relaxed);
+        self.range_bytes.fetch_add(len, Ordering::Relaxed);
+        Ok(body)
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ArchiveReport {
+    pub segments_archived: usize,
+    pub segments_skipped: usize,
+    pub local_bytes_freed: u64,
+    pub bucket: String,
+    pub prefix: String,
+}
+
+/// Uploads `data.l0b` for eligible local segments to S3 (SigV4 PUT), atomically commits
+/// `remote.json`, and removes the local `data.l0b` while keeping `manifest.json` + `index.l0i` local.
+pub fn archive_segments_to_s3(
+    db_dir: &Path,
+    endpoint: &str,
+    region: &str,
+    bucket: &str,
+    prefix: &str,
+    keep_recent_local: usize,
+) -> Result<ArchiveReport, SegmentError> {
+    let creds = S3Credentials::from_env()?;
+    let host_port = parse_http_host_port(endpoint)?;
+
+    let mut seg_dirs = Vec::new();
+    for entry in fs::read_dir(db_dir)? {
+        let entry = entry?;
+        let p = entry.path();
+        if p.is_dir() && p.join("manifest.json").exists() {
+            seg_dirs.push(p);
+        }
+    }
+    seg_dirs.sort();
+
+    let eligible_count = seg_dirs.len().saturating_sub(keep_recent_local);
+    let mut archived = 0usize;
+    let mut skipped = 0usize;
+    let mut freed = 0u64;
+
+    let clean_prefix = prefix.trim_matches('/');
+    let clean_bucket = bucket.trim_matches('/');
+
+    for seg_dir in seg_dirs.into_iter().take(eligible_count) {
+        let data_path = seg_dir.join("data.l0b");
+        let remote_path = seg_dir.join("remote.json");
+        if !data_path.exists() || remote_path.exists() {
+            skipped += 1;
+            continue;
+        }
+        let seg_name = seg_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| SegmentError::Invalid("invalid segment dir name".into()))?;
+        let key = if clean_prefix.is_empty() {
+            format!("{seg_name}/data.l0b")
+        } else {
+            format!("{clean_prefix}/{seg_name}/data.l0b")
+        };
+        let payload = fs::read(&data_path)?;
+        let data_bytes = payload.len() as u64;
+        let uri_path = format!("/{clean_bucket}/{key}");
+
+        // 1. Upload data.l0b with SigV4 content SHA-256 verification.
+        s3_http_request(&host_port, region, &creds, "PUT", &uri_path, None, &payload)?;
+
+        // 2. Atomically write remote.json with fsync.
+        let pointer = RemoteSegmentPointer {
+            endpoint: endpoint.trim_end_matches('/').to_string(),
+            region: region.to_string(),
+            bucket: clean_bucket.to_string(),
+            key,
+            data_bytes,
+        };
+        let tmp_remote = seg_dir.join("remote.json.tmp");
+        {
+            let mut f = fs::File::create(&tmp_remote)?;
+            let encoded = serde_json::to_vec_pretty(&pointer)?;
+            f.write_all(&encoded)?;
+            f.sync_all()?;
+        }
+        fs::rename(&tmp_remote, &remote_path)?;
+
+        // 3. Remove local data.l0b (manifest.json + index.l0i remain local).
+        fs::remove_file(&data_path)?;
+        archived += 1;
+        freed = freed.saturating_add(data_bytes);
+    }
+
+    Ok(ArchiveReport {
+        segments_archived: archived,
+        segments_skipped: skipped,
+        local_bytes_freed: freed,
+        bucket: clean_bucket.to_string(),
+        prefix: clean_prefix.to_string(),
+    })
+}
+
+fn parse_http_host_port(endpoint: &str) -> Result<String, SegmentError> {
+    let trimmed = endpoint.trim().trim_end_matches('/');
+    if trimmed.starts_with("https://") {
+        return Err(SegmentError::Invalid(
+            "HTTPS S3 endpoints are not yet enabled in the zero-TLS minimal client; use http:// or a local TLS tunnel"
+                .into(),
+        ));
+    }
+    let rest = trimmed.strip_prefix("http://").unwrap_or(trimmed);
+    if rest.is_empty() || rest.contains('/') {
+        return Err(SegmentError::Invalid(format!(
+            "invalid S3 endpoint '{endpoint}' (expected http://host:port)"
+        )));
+    }
+    if rest.contains(':') {
+        Ok(rest.to_string())
+    } else {
+        Ok(format!("{rest}:80"))
+    }
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    hex_lower(&hasher.finalize())
+}
+
+fn hmac_sha256(key: &[u8], msg: &[u8]) -> Vec<u8> {
+    let mut mac = HmacSha256::new_from_slice(key).expect("HMAC accepts any key size");
+    mac.update(msg);
+    mac.finalize().into_bytes().to_vec()
+}
+
+/// Converts Unix epoch seconds into `(YYYYMMDD, YYYYMMDDTHHMMSSZ)` in UTC.
+fn utc_amz_timestamps() -> (String, String) {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let days = secs.div_euclid(86_400);
+    let tod = secs.rem_euclid(86_400);
+    let hour = tod / 3600;
+    let min = (tod % 3600) / 60;
+    let sec = tod % 60;
+
+    // Howard Hinnant civil-from-days algorithm (exact UTC calendar).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+
+    let date_stamp = format!("{year:04}{m:02}{d:02}");
+    let amz_date = format!("{date_stamp}T{hour:02}{min:02}{sec:02}Z");
+    (date_stamp, amz_date)
+}
+
+fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, SegmentError> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        let rel = raw[pos..]
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .ok_or_else(|| SegmentError::Invalid("malformed chunked S3 response".into()))?;
+        let line = std::str::from_utf8(&raw[pos..pos + rel])
+            .map_err(|e| SegmentError::Invalid(format!("invalid chunk utf8: {e}")))?;
+        let hex = line.split(';').next().unwrap_or("").trim();
+        let len = usize::from_str_radix(hex, 16)
+            .map_err(|e| SegmentError::Invalid(format!("invalid chunk size '{hex}': {e}")))?;
+        pos += rel + 2;
+        if len == 0 {
+            break;
+        }
+        if pos + len > raw.len() {
+            return Err(SegmentError::Invalid("truncated chunked S3 body".into()));
+        }
+        out.extend_from_slice(&raw[pos..pos + len]);
+        pos += len;
+        if pos + 2 <= raw.len() && &raw[pos..pos + 2] == b"\r\n" {
+            pos += 2;
+        }
+    }
+    Ok(out)
+}
+
+fn s3_http_request(
+    host_port: &str,
+    region: &str,
+    creds: &S3Credentials,
+    method: &str,
+    uri_path: &str,
+    range_header: Option<&str>,
+    body: &[u8],
+) -> Result<Vec<u8>, SegmentError> {
+    let (date_stamp, amz_date) = utc_amz_timestamps();
+    let payload_hash = sha256_hex(body);
+
+    let (canonical_headers, signed_headers, extra_hdr) = if let Some(rng) = range_header {
+        (
+            format!(
+                "host:{host_port}\nrange:{rng}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n"
+            ),
+            "host;range;x-amz-content-sha256;x-amz-date",
+            format!("Range: {rng}\r\n"),
+        )
+    } else {
+        (
+            format!(
+                "host:{host_port}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n"
+            ),
+            "host;x-amz-content-sha256;x-amz-date",
+            String::new(),
+        )
+    };
+
+    let canonical_request =
+        format!("{method}\n{uri_path}\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}");
+    let credential_scope = format!("{date_stamp}/{region}/s3/aws4_request");
+    let string_to_sign = format!(
+        "AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{}",
+        sha256_hex(canonical_request.as_bytes())
+    );
+
+    let k_date = hmac_sha256(
+        format!("AWS4{}", creds.secret_access_key).as_bytes(),
+        date_stamp.as_bytes(),
+    );
+    let k_region = hmac_sha256(&k_date, region.as_bytes());
+    let k_service = hmac_sha256(&k_region, b"s3");
+    let k_signing = hmac_sha256(&k_service, b"aws4_request");
+    let signature = hex_lower(&hmac_sha256(&k_signing, string_to_sign.as_bytes()));
+
+    let authorization = format!(
+        "AWS4-HMAC-SHA256 Credential={}/{}, SignedHeaders={}, Signature={}",
+        creds.access_key_id, credential_scope, signed_headers, signature
+    );
+
+    let req_head = format!(
+        "{method} {uri_path} HTTP/1.1\r\nHost: {host_port}\r\n{extra_hdr}x-amz-content-sha256: {payload_hash}\r\nx-amz-date: {amz_date}\r\nAuthorization: {authorization}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+
+    let mut stream = TcpStream::connect(host_port)
+        .map_err(|e| SegmentError::Invalid(format!("S3 connect {host_port} failed: {e}")))?;
+    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(60)))?;
+    stream.write_all(req_head.as_bytes())?;
+    if !body.is_empty() {
+        stream.write_all(body)?;
+    }
+    stream.flush()?;
+
+    let mut resp = Vec::with_capacity(4096);
+    stream.read_to_end(&mut resp)?;
+
+    let header_end = resp
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| SegmentError::Invalid(format!("malformed S3 response from {host_port}")))?;
+    let head = std::str::from_utf8(&resp[..header_end])
+        .map_err(|e| SegmentError::Invalid(format!("invalid S3 response header utf8: {e}")))?;
+    let status_code = head
+        .lines()
+        .next()
+        .unwrap_or("")
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    let is_chunked = head.lines().any(|l| {
+        let lower = l.to_ascii_lowercase();
+        lower.starts_with("transfer-encoding:") && lower.contains("chunked")
+    });
+
+    let raw_body = &resp[header_end + 4..];
+    let resp_body = if is_chunked {
+        decode_chunked_body(raw_body)?
+    } else {
+        raw_body.to_vec()
+    };
+
+    if status_code != 200 && status_code != 206 {
+        let msg = String::from_utf8_lossy(&resp_body);
+        return Err(SegmentError::Invalid(format!(
+            "S3 {method} {uri_path} failed with HTTP {status_code}: {msg}"
+        )));
+    }
+    Ok(resp_body)
+}

@@ -1,0 +1,33 @@
+# Vector drop-in recipe: mirror/shadow shipping to log0 alongside an existing sink.
+# Test locally: vector --config examples/shippers/vector.toml
+
+[sources.app_logs]
+type = "file"
+include = ["/var/log/nginx/access.log", "/var/log/caddy/*.log"]
+read_from = "end"
+
+[transforms.normalize]
+type = "remap"
+inputs = ["app_logs"]
+source = '''
+.stream = "edge/web"
+if !exists(.ts) { .ts = format_timestamp!(now(), "%+") }
+'''
+
+# Primary/shadow sink to log0 (gzip-compressed NDJSON)
+[sinks.log0]
+type = "http"
+inputs = ["normalize"]
+uri = "http://127.0.0.1:9420/insert/ndjson"
+method = "post"
+compression = "gzip"
+encoding.codec = "json"
+framing.method = "newline_delimited"
+batch.max_bytes = 4194304
+batch.timeout_secs = 2
+
+# Optional: keep shipping to your existing Elasticsearch / OpenSearch / Loki cluster
+# [sinks.existing_cluster]
+# type = "elasticsearch"
+# inputs = ["normalize"]
+# endpoints = ["https://existing-es.internal:9200"]
