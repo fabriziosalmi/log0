@@ -1,0 +1,281 @@
+{
+  "manifest": {
+    "corpus": "app-json",
+    "tier": "smoke",
+    "seed": 42,
+    "rows": 1000000,
+    "bytes": 428845346,
+    "sha256": "eacdfe4eb62cb7e26867820bd0d3b5126275295ac911f993f09dd8114c9c0da0",
+    "start_ts_ns": 1767225600000919713,
+    "end_ts_ns": 1767830399395737917,
+    "data_file": "app-json-smoke.ndjson",
+    "query_params": {
+      "q1_needle_field": "trace_id",
+      "q1_needle_value": "needle-000000000000002a-trc-0001",
+      "q2_exact_ip": "198.51.100.77",
+      "q3_cidr": "10.24.0.0/16",
+      "q3_window_start_ns": 1767744000000000000,
+      "q3_window_end_ns": 1767830400000000000,
+      "q4_static_phrase": "upstream timed out",
+      "q5_substring_a": "deadlock",
+      "q5_substring_b": "retry",
+      "q6_uri_regex": "^/api/v[12]/orders/[0-9]+$",
+      "q7_min_latency_ms": 500,
+      "q7_min_status": 500,
+      "q8_topk": 20,
+      "q9_stream": "prod-eu/orders-api",
+      "q9_severity": "error",
+      "q9_bucket_secs": 300,
+      "q10_stream": "prod-eu/orders-api",
+      "q10_window_start_ns": 1767398400000000000,
+      "q10_window_end_ns": 1767571200000000000,
+      "q10_min_latency_ms": 200,
+      "q10_msg_substring": "upstream"
+    }
+  },
+  "results": [
+    {
+      "engine": "victorialogs",
+      "ingest_s": 4.32,
+      "ingest_rows_s": 231457.5,
+      "ingest_mib_s": 94.66,
+      "disk_bytes": 69068124,
+      "disk_bytes_per_row": 69.07,
+      "peak_rss_mib": 257.4,
+      "queries": {
+        "Q1": {
+          "status": "PASS",
+          "expected": 1,
+          "got": 1,
+          "p50_ms": 8.86,
+          "p99_ms": 11.18
+        },
+        "Q2": {
+          "status": "PASS",
+          "expected": 212,
+          "got": 212,
+          "p50_ms": 18.05,
+          "p99_ms": 28.72
+        },
+        "Q3": {
+          "status": "PASS",
+          "expected": 712,
+          "got": 712,
+          "p50_ms": 11.68,
+          "p99_ms": 15.03
+        },
+        "Q4": {
+          "status": "PASS",
+          "expected": 16992,
+          "got": 16992,
+          "p50_ms": 54.16,
+          "p99_ms": 89.7
+        },
+        "Q5": {
+          "status": "PASS",
+          "expected": 301,
+          "got": 301,
+          "p50_ms": 29.14,
+          "p99_ms": 51.41
+        },
+        "Q6": {
+          "status": "PASS",
+          "expected": 40324,
+          "got": 40324,
+          "p50_ms": 31.7,
+          "p99_ms": 36.97
+        },
+        "Q7": {
+          "status": "PASS",
+          "expected": 6943,
+          "got": 6943,
+          "p50_ms": 7.29,
+          "p99_ms": 9.69
+        },
+        "Q8": {
+          "status": "PASS",
+          "expected": 11107,
+          "got": 11107,
+          "p50_ms": 47.49,
+          "p99_ms": 52.4
+        },
+        "Q9": {
+          "status": "PASS",
+          "expected": 2710,
+          "got": 2710,
+          "p50_ms": 5.54,
+          "p99_ms": 10.21
+        },
+        "Q10": {
+          "status": "PASS",
+          "expected": 3162,
+          "got": 3162,
+          "p50_ms": 2.98,
+          "p99_ms": 6.9
+        }
+      }
+    },
+    {
+      "engine": "clickhouse",
+      "ingest_s": 3.498,
+      "ingest_rows_s": 285913.3,
+      "ingest_mib_s": 116.93,
+      "disk_bytes": 97090651,
+      "disk_bytes_per_row": 97.09,
+      "peak_rss_mib": 467.8,
+      "queries": {
+        "Q1": {
+          "status": "PASS",
+          "expected": 1,
+          "got": 1,
+          "p50_ms": 8.74,
+          "p99_ms": 31.15
+        },
+        "Q2": {
+          "status": "PASS",
+          "expected": 212,
+          "got": 212,
+          "p50_ms": 7.53,
+          "p99_ms": 7.76
+        },
+        "Q3": {
+          "status": "PASS",
+          "expected": 712,
+          "got": 712,
+          "p50_ms": 7.2,
+          "p99_ms": 8.74
+        },
+        "Q4": {
+          "status": "PASS",
+          "expected": 16992,
+          "got": 16992,
+          "p50_ms": 9.79,
+          "p99_ms": 10.76
+        },
+        "Q5": {
+          "status": "PASS",
+          "expected": 301,
+          "got": 301,
+          "p50_ms": 8.8,
+          "p99_ms": 9.03
+        },
+        "Q6": {
+          "status": "PASS",
+          "expected": 40324,
+          "got": 40324,
+          "p50_ms": 9.54,
+          "p99_ms": 10.67
+        },
+        "Q7": {
+          "status": "PASS",
+          "expected": 6943,
+          "got": 6943,
+          "p50_ms": 4.89,
+          "p99_ms": 6.95
+        },
+        "Q8": {
+          "status": "PASS",
+          "expected": 11107,
+          "got": 11107,
+          "p50_ms": 14.11,
+          "p99_ms": 17.92
+        },
+        "Q9": {
+          "status": "PASS",
+          "expected": 2710,
+          "got": 2710,
+          "p50_ms": 3.32,
+          "p99_ms": 4.08
+        },
+        "Q10": {
+          "status": "PASS",
+          "expected": 3162,
+          "got": 3162,
+          "p50_ms": 3.36,
+          "p99_ms": 3.52
+        }
+      }
+    },
+    {
+      "engine": "opensearch",
+      "ingest_s": 44.197,
+      "ingest_rows_s": 22626.1,
+      "ingest_mib_s": 9.25,
+      "disk_bytes": 676281622,
+      "disk_bytes_per_row": 676.28,
+      "peak_rss_mib": 2152.4,
+      "queries": {
+        "Q1": {
+          "status": "PASS",
+          "expected": 1,
+          "got": 1,
+          "p50_ms": 3.39,
+          "p99_ms": 4.69
+        },
+        "Q2": {
+          "status": "PASS",
+          "expected": 212,
+          "got": 212,
+          "p50_ms": 3.5,
+          "p99_ms": 5.34
+        },
+        "Q3": {
+          "status": "PASS",
+          "expected": 712,
+          "got": 712,
+          "p50_ms": 2.4,
+          "p99_ms": 2.82
+        },
+        "Q4": {
+          "status": "PASS",
+          "expected": 16992,
+          "got": 16992,
+          "p50_ms": 2.27,
+          "p99_ms": 3.01
+        },
+        "Q5": {
+          "status": "PASS",
+          "expected": 301,
+          "got": 301,
+          "p50_ms": 8.68,
+          "p99_ms": 8.97
+        },
+        "Q6": {
+          "status": "PASS",
+          "expected": 40324,
+          "got": 40324,
+          "p50_ms": 5.96,
+          "p99_ms": 7.93
+        },
+        "Q7": {
+          "status": "PASS",
+          "expected": 6943,
+          "got": 6943,
+          "p50_ms": 3.75,
+          "p99_ms": 4.39
+        },
+        "Q8": {
+          "status": "PASS",
+          "expected": 11107,
+          "got": 11107,
+          "p50_ms": 4.61,
+          "p99_ms": 7.25
+        },
+        "Q9": {
+          "status": "PASS",
+          "expected": 2710,
+          "got": 2710,
+          "p50_ms": 8.31,
+          "p99_ms": 11.87
+        },
+        "Q10": {
+          "status": "PASS",
+          "expected": 3162,
+          "got": 3162,
+          "p50_ms": 4.55,
+          "p99_ms": 5.77
+        }
+      }
+    }
+  ]
+}

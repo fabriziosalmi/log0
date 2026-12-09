@@ -1,0 +1,98 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+            strip_cmd: strip
+            cross_arm64: false
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-22.04
+            strip_cmd: aarch64-linux-gnu-strip
+            cross_arm64: true
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            strip_cmd: strip
+            cross_arm64: false
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+
+      - name: Install ARM64 cross-compiler
+        if: matrix.cross_arm64
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+
+      - name: Build release binary
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
+        run: cargo build --release --locked --target ${{ matrix.target }} -p log0-cli
+
+      - name: Package tarball
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME:-dev}"
+          BIN="target/${{ matrix.target }}/release/log0"
+          ${{ matrix.strip_cmd }} "${BIN}"
+          STAGE="log0-${TAG}-${{ matrix.target }}"
+          mkdir -p "${STAGE}"
+          cp "${BIN}" LICENSE README.md "${STAGE}/"
+          tar -czf "${STAGE}.tar.gz" "${STAGE}"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: log0-${{ matrix.target }}
+          path: log0-*.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        working-directory: dist
+        run: sha256sum *.tar.gz > SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" dist/* \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "log0 ${GITHUB_REF_NAME}" \
+            --generate-notes

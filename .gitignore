@@ -1,0 +1,5 @@
+/target
+/bench-data
+*.ndjson
+*.ndjson.zst
+.DS_Store

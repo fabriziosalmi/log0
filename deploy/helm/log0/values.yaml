@@ -1,0 +1,30 @@
+image:
+  repository: ghcr.io/fabriziosalmi/log0
+  tag: "1.0.0"
+  pullPolicy: IfNotPresent
+
+service:
+  type: ClusterIP
+  httpPort: 9420
+  syslogUdpPort: 5514
+
+persistence:
+  enabled: true
+  size: 50Gi
+  storageClassName: ""
+
+resources:
+  requests:
+    cpu: 250m
+    memory: 256Mi
+  limits:
+    cpu: 2000m
+    memory: 2Gi
+
+extraArgs:
+  - --flush-secs=5
+  - --compact-interval-secs=300
+
+networkPolicy:
+  enabled: true
+  allowedNamespaces: []

@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/log0-core",
+    "crates/log0-cli",
+    "crates/log0-bench",
+]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/fabriziosalmi/log0"
+readme = "README.md"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = 3
