@@ -1,4 +1,5 @@
 mod mcp;
+mod openobserve;
 mod peers;
 mod server;
 
@@ -142,6 +143,22 @@ enum Commands {
         /// Keep the N most recent segments on local NVMe
         #[arg(long, default_value_t = 0)]
         keep_local: usize,
+    },
+    /// Export logs from a local log0 DB into OpenObserve via POST /api/{org}/{stream}/_multi (zstd + Basic Auth)
+    Export {
+        #[arg(long)]
+        db: PathBuf,
+        #[arg(long)]
+        openobserve_url: String,
+        #[arg(long, default_value = "default")]
+        org: String,
+        #[arg(long, default_value = "log0")]
+        stream: String,
+        /// Optional log0 filter expression (e.g. 'severity=error'); exports entire DB when omitted
+        #[arg(long)]
+        query: Option<String>,
+        #[arg(long, default_value_t = 4096)]
+        batch_rows: usize,
     },
     /// Run native stdio MCP server exposing log0_inspect, log0_templates, and log0_query to AI agents
     Mcp {
@@ -411,6 +428,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 rep.bucket,
                 rep.prefix,
                 (rep.local_bytes_freed as f64) / (1024.0 * 1024.0)
+            );
+        }
+        Commands::Export {
+            db,
+            openobserve_url,
+            org,
+            stream,
+            query,
+            batch_rows,
+        } => {
+            let rep = openobserve::export_to_openobserve(
+                &db,
+                &openobserve_url,
+                &org,
+                &stream,
+                query.as_deref(),
+                batch_rows,
+            )?;
+            println!(
+                "exported {} rows in {} zstd batches ({:.2} KiB compressed / {:.2} KiB raw) to {}/api/{}/{}/_multi in {:.2} ms",
+                rep.rows_exported,
+                rep.batches_sent,
+                (rep.compressed_bytes_sent as f64) / 1024.0,
+                (rep.raw_bytes_sent as f64) / 1024.0,
+                openobserve_url.trim_end_matches('/'),
+                org,
+                stream,
+                rep.elapsed_ms
             );
         }
         Commands::Mcp { db } => {

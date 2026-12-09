@@ -402,6 +402,215 @@ async fn insert_ndjson_handler(
     Ok((StatusCode::OK, format!("{{\"ingested\":{count}}}\n")))
 }
 
+/// OpenObserve-compatible JSON array ingestion (`POST /api/{org}/{stream}/_json`).
+async fn openobserve_json_handler(
+    State(state): State<Arc<AppState>>,
+    AxumPath((org, stream)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<(StatusCode, Json<Value>), (StatusCode, String)> {
+    let decoded = decode_http_body(&headers, body)?;
+    let byte_len = decoded.len() as u64;
+    let default_stream = format!("{org}/{stream}");
+    let rows = tokio::task::spawn_blocking(move || -> Result<Vec<IngestRow>, String> {
+        let parsed: Value = serde_json::from_slice(&decoded)
+            .map_err(|e| format!("invalid OpenObserve _json payload: {e}"))?;
+        let items = match parsed {
+            Value::Array(arr) => arr,
+            Value::Object(_) => vec![parsed],
+            _ => return Err("OpenObserve _json expects a JSON array or object".into()),
+        };
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            out.push(openobserve_value_to_row(item, &default_stream, &org)?);
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+
+    let count = rows.len() as u64;
+    state.tx.send(FlusherMsg::Batch(rows)).await.map_err(|_| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "ingest channel closed".into(),
+        )
+    })?;
+    state
+        .metrics
+        .ingested_rows
+        .fetch_add(count, Ordering::Relaxed);
+    state
+        .metrics
+        .ingested_bytes
+        .fetch_add(byte_len, Ordering::Relaxed);
+
+    Ok((
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "code": 200,
+            "status": [{
+                "name": stream,
+                "successful": count,
+                "failed": 0
+            }]
+        })),
+    ))
+}
+
+/// OpenObserve-compatible NDJSON ingestion (`POST /api/{org}/{stream}/_multi`).
+async fn openobserve_multi_handler(
+    State(state): State<Arc<AppState>>,
+    AxumPath((org, stream)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<(StatusCode, Json<Value>), (StatusCode, String)> {
+    let decoded = decode_http_body(&headers, body)?;
+    let byte_len = decoded.len() as u64;
+    let default_stream = format!("{org}/{stream}");
+    let rows = tokio::task::spawn_blocking(move || -> Result<Vec<IngestRow>, String> {
+        let text = std::str::from_utf8(&decoded).map_err(|e| format!("invalid utf8: {e}"))?;
+        let mut out = Vec::new();
+        for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let val: Value = serde_json::from_str(line)
+                .map_err(|e| format!("invalid NDJSON line in _multi: {e}"))?;
+            out.push(openobserve_value_to_row(val, &default_stream, &org)?);
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+
+    let count = rows.len() as u64;
+    state.tx.send(FlusherMsg::Batch(rows)).await.map_err(|_| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "ingest channel closed".into(),
+        )
+    })?;
+    state
+        .metrics
+        .ingested_rows
+        .fetch_add(count, Ordering::Relaxed);
+    state
+        .metrics
+        .ingested_bytes
+        .fetch_add(byte_len, Ordering::Relaxed);
+
+    Ok((
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "code": 200,
+            "status": [{
+                "name": stream,
+                "successful": count,
+                "failed": 0
+            }]
+        })),
+    ))
+}
+
+fn parse_openobserve_ts(val: &Value) -> Option<i64> {
+    if let Some(n) = val.as_i64() {
+        if n > 1_000_000_000_000_000_000 {
+            return Some(n); // ns
+        } else if n > 1_000_000_000_000_000 {
+            return Some(n.saturating_mul(1_000)); // us (OpenObserve default)
+        } else if n > 1_000_000_000_000 {
+            return Some(n.saturating_mul(1_000_000)); // ms
+        } else {
+            return Some(n.saturating_mul(1_000_000_000)); // s
+        }
+    }
+    val.as_str().and_then(parse_rfc3339_ns)
+}
+
+fn openobserve_value_to_row(
+    val: Value,
+    default_stream: &str,
+    org: &str,
+) -> Result<IngestRow, String> {
+    let map = match val {
+        Value::Object(m) => m,
+        _ => return Err("OpenObserve log entry must be a JSON object".into()),
+    };
+    let ts_ns = map
+        .get("_timestamp")
+        .or_else(|| map.get("@timestamp"))
+        .or_else(|| map.get("ts"))
+        .and_then(parse_openobserve_ts)
+        .unwrap_or_else(now_ns);
+    let stream = map
+        .get("stream")
+        .and_then(|v| v.as_str())
+        .unwrap_or(default_stream)
+        .to_string();
+    let sev_str = map
+        .get("severity")
+        .or_else(|| map.get("level"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("info");
+    let severity = severity_to_u8(sev_str);
+
+    let mut fields = Vec::with_capacity(map.len() + 1);
+    fields.push(("org".to_string(), CellValue::Str(org.to_string())));
+    for (k, v) in map {
+        if matches!(
+            k.as_str(),
+            "_timestamp" | "@timestamp" | "ts" | "stream" | "severity" | "level"
+        ) {
+            continue;
+        }
+        let key = if k == "log" || k == "message" {
+            "msg".to_string()
+        } else {
+            k
+        };
+        let cell = match v {
+            Value::Null => CellValue::Null,
+            Value::Bool(b) => CellValue::Bool(b),
+            Value::Number(n) => {
+                if let Some(i) = n.as_i64() {
+                    CellValue::Int64(i)
+                } else if let Some(f) = n.as_f64() {
+                    CellValue::Float64(f)
+                } else {
+                    CellValue::Str(n.to_string())
+                }
+            }
+            Value::String(s) => CellValue::Str(s),
+            other => CellValue::Str(other.to_string()),
+        };
+        fields.push((key, cell));
+    }
+    Ok(IngestRow {
+        ts_ns,
+        stream,
+        severity,
+        fields,
+    })
+}
+
+async fn openobserve_bulk_alias(
+    state: State<Arc<AppState>>,
+    _path: AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<(StatusCode, String), (StatusCode, String)> {
+    elastic_bulk_handler(state, headers, body).await
+}
+
+async fn openobserve_otlp_alias(
+    state: State<Arc<AppState>>,
+    _path: AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<(StatusCode, String), (StatusCode, String)> {
+    otlp_logs_handler(state, headers, body).await
+}
+
 /// Elasticsearch / OpenSearch Bulk API shim (`POST /_bulk`) for Filebeat, Logstash, Vector.
 async fn elastic_bulk_handler(
     State(state): State<Arc<AppState>>,
@@ -1163,6 +1372,13 @@ pub fn run_serve(cfg: ServeConfig) -> Result<(), Box<dyn std::error::Error>> {
             .route("/metrics", get(metrics_handler))
             .route("/insert/ndjson", post(insert_ndjson_handler))
             .route("/_bulk", post(elastic_bulk_handler))
+            .route("/api/{org}/{stream}/_json", post(openobserve_json_handler))
+            .route(
+                "/api/{org}/{stream}/_multi",
+                post(openobserve_multi_handler),
+            )
+            .route("/api/{org}/_bulk", post(openobserve_bulk_alias))
+            .route("/api/{org}/v1/logs", post(openobserve_otlp_alias))
             .route("/loki/api/v1/push", post(loki_push_handler))
             .route("/loki/api/v1/labels", get(loki_labels_handler))
             .route(

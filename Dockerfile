@@ -39,5 +39,7 @@ VOLUME ["/data"]
 
 EXPOSE 9420/tcp 5514/udp
 
+USER 65532:65532
+
 ENTRYPOINT ["/usr/local/bin/log0"]
 CMD ["serve", "--db", "/data", "--listen", "0.0.0.0:9420", "--syslog-udp", "0.0.0.0:5514"]

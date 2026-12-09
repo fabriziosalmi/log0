@@ -20,6 +20,10 @@ services:
       - --flush-secs
       - "2"
     restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 1g
 
   grafana:
     image: grafana/grafana-oss:11.6.0
@@ -36,6 +40,10 @@ services:
     depends_on:
       - log0
     restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 512m
 
 volumes:
   log0-data:

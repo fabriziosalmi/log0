@@ -4,7 +4,7 @@
 
 `log0` stores and searches hundreds of millions of log lines on one machine without a cluster, without schemas, and without gigabytes of RAM. It compresses 42 GB of raw JSON logs down to **3.5 GB on disk**, ingests over **600,000 lines per second**, and answers searches in **milliseconds** while staying under **500 MB of memory**.
 
-It drops straight into your existing tools: **Grafana**, **Vector**, **Fluent Bit**, **OpenTelemetry**, **Caddy**, **Nginx**, **Syslog**, **S3 / Garage**, and **AI agents via MCP**.
+It drops straight into your existing tools: **Grafana**, **OpenObserve**, **Vector**, **Fluent Bit**, **OpenTelemetry**, **Caddy**, **Nginx**, **Syslog**, **S3 / Garage**, and **AI agents via MCP**.
 
 ![log0 Benchmark Comparison](bench/log0-benchmark-linkedin.svg)
 
@@ -60,7 +60,8 @@ Send logs via any standard protocol (all HTTP endpoints support transparent `gzi
 | Protocol | Endpoint | Works With |
 | :--- | :--- | :--- |
 | NDJSON / CLF / Plain text | `POST /insert/ndjson` | `curl`, Vector, Fluent Bit |
-| Elasticsearch / OpenSearch Bulk | `POST /_bulk` | Filebeat, Logstash, Vector |
+| Elasticsearch / OpenSearch Bulk | `POST /_bulk`, `POST /api/{org}/_bulk` | Filebeat, Logstash, Vector |
+| OpenObserve JSON / Multi / OTLP | `POST /api/{org}/{stream}/_json`, `/_multi`, `/api/{org}/v1/logs` | OpenObserve shippers, Alert Webhooks |
 | Grafana Loki Push & Query | `POST /loki/api/v1/push`, `GET /loki/api/v1/query_range` | Grafana, Promtail, Alloy |
 | OpenTelemetry Logs | `POST /v1/logs` (OTLP/HTTP JSON) | OTel Collector |
 | Syslog | UDP `:5514` | `rsyslog`, firewalls, routers |
@@ -101,6 +102,7 @@ cargo build --release -p log0-cli
 - **systemd (hardened)**: [deploy/systemd/log0.service](deploy/systemd/log0.service)
 - **Kubernetes / Helm**: [deploy/helm/log0/](deploy/helm/log0/)
 - **Homebrew formula**: [deploy/homebrew/log0.rb](deploy/homebrew/log0.rb)
+- **OpenObserve bidirectional stack**: [examples/openobserve-stack/](examples/openobserve-stack/) (`log0 serve` OpenObserve-compatible ingestion + `log0 export` with `zstd` to OpenObserve `/_multi`)
 
 ---
 

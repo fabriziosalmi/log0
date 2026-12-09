@@ -5,7 +5,6 @@ use std::time::Duration;
 use log0_core::QueryOutput;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PeerFailure {
@@ -101,7 +100,7 @@ pub async fn query_peer_http(
     );
 
     tokio::time::timeout(timeout, async move {
-        let mut stream = TcpStream::connect(&addr)
+        let mut stream = tokio::net::TcpStream::connect(&addr)
             .await
             .map_err(|e| format!("connect {addr} failed: {e}"))?;
         stream
