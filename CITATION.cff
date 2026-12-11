@@ -9,6 +9,7 @@ authors:
     alias: "fabriziosalmi"
 repository-code: "https://github.com/fabriziosalmi/log0"
 url: "https://github.com/fabriziosalmi/log0"
+license: "Apache-2.0"
 version: "1.0.0"
 date-released: "2026-12-09"
 keywords:
