@@ -379,6 +379,8 @@ fn connect(host_port: &str) -> std::io::Result<TcpStream> {
     Err(last)
 }
 
+/// Fails with `SegmentError::Io` if there was no answer at all: the next request would not get one
+/// either.
 fn s3_http_request(
     host_port: &str,
     region: &str,
@@ -436,8 +438,9 @@ fn s3_http_request(
         body.len()
     );
 
-    let mut stream = connect(host_port)
-        .map_err(|e| SegmentError::Invalid(format!("S3 connect {host_port} failed: {e}")))?;
+    let mut stream = connect(host_port).map_err(|e| {
+        std::io::Error::new(e.kind(), format!("S3 connect {host_port} failed: {e}"))
+    })?;
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
     stream.set_write_timeout(Some(Duration::from_secs(60)))?;
     stream.write_all(req_head.as_bytes())?;
@@ -455,6 +458,10 @@ fn s3_http_request(
         ));
     }
 
+    if resp.is_empty() {
+        let message = format!("S3 host {host_port} closed the connection without an answer");
+        return Err(std::io::Error::new(ErrorKind::UnexpectedEof, message).into());
+    }
     let header_end = resp
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -489,4 +496,26 @@ fn s3_http_request(
         )));
     }
     Ok(resp_body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `empty_trash` gives up on the other objects only for this kind of error.
+    #[test]
+    fn unreachable_host_is_an_io_error() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        drop(listener);
+        let creds = S3Credentials {
+            access_key_id: "id".into(),
+            secret_access_key: "secret".into(),
+        };
+        let result = s3_http_request(&host, "r", &creds, "DELETE", "/b/k", None, &[]);
+        let Err(SegmentError::Io(e)) = result else {
+            panic!("{result:?}")
+        };
+        assert!(e.to_string().starts_with("S3 connect"));
+    }
 }
