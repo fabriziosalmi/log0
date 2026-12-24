@@ -4,6 +4,10 @@ All notable changes to `log0` are documented in this file.
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-24
+
+Databases of version 1.0.0 work as they are. See "Changed" before you upgrade.
+
 ### Added
 - Metric queries in the Loki API: `count_over_time` and `rate` with `offset`, `sum`, `min`, `max`, `avg`, `count`, `topk`, and `bottomk` with `by` or `without`, arithmetic, and comparisons. Grafana graphs, the log volume in Explore, and the connection test of the data source work.
 - LogQL: `!=`, `!~`, `|= "a" or "b"`, numeric and `ip()` label filters, `and`, `or`, and parentheses. Unsupported stages are still rejected with an error that names them.

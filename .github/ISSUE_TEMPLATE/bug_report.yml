@@ -20,6 +20,6 @@ body:
     id: env
     attributes:
       label: Environment
-      placeholder: "log0 v1.0.0, Ubuntu 24.04 x86_64 / macOS arm64"
+      placeholder: "log0 v1.1.0, Ubuntu 24.04 x86_64 / macOS arm64"
     validations:
       required: true
