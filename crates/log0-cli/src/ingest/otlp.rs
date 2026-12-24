@@ -11,7 +11,7 @@ use axum::response::{IntoResponse, Response};
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use log0_core::fast_json::infer_severity;
 use log0_core::types::severity_to_u8;
-use log0_core::{CellValue, ParsedRow};
+use log0_core::{CellValue, ParsedRow, free_name};
 use serde_json::{Map, Value};
 
 use super::admission::{Body, Budget};
@@ -84,26 +84,24 @@ impl Record {
             ("event_name", self.event_name),
         ];
         // For a repeated name the last value wins, so the record's own come last.
-        let fields = origin
+        let mut fields: Vec<_> = origin
             .attributes
             .iter()
             .cloned()
             .chain(self.attributes)
-            .map(|(k, v)| {
-                if k == "msg" {
-                    ("msg_field".into(), v)
-                } else {
-                    (k, v)
-                }
-            })
             .map(|(k, v)| (k, CellValue::from_json(v)))
-            .chain(
-                ids.into_iter()
-                    .filter(|(_, v)| !v.is_empty())
-                    .map(|(k, v)| (k.to_string(), CellValue::Str(v))),
-            )
-            .chain([("msg".to_string(), CellValue::Str(msg))])
             .collect();
+        let own = ids.into_iter().filter(|(_, v)| !v.is_empty());
+        for (name, value) in own.chain([("msg", msg)]) {
+            // An attribute with the name of a part of the record is something else.
+            if fields.iter().any(|(k, _)| k == name) {
+                let free = free_name(name, "_field", |n| fields.iter().any(|(k, _)| k == n));
+                for (k, _) in fields.iter_mut().filter(|(k, _)| k == name) {
+                    k.clone_from(&free);
+                }
+            }
+            fields.push((name.to_string(), CellValue::Str(value)));
+        }
         ParsedRow {
             // Zero means unknown.
             ts_ns: [self.time_ns, self.observed_ns]
@@ -223,6 +221,16 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// JSON has no numbers for these three, and OTLP JSON uses the same names.
+fn double(f: f64) -> Value {
+    match f {
+        f64::INFINITY => "Infinity".into(),
+        f64::NEG_INFINITY => "-Infinity".into(),
+        f if f.is_nan() => "NaN".into(),
+        f => f.into(),
+    }
+}
+
 fn proto_any_value(message: &[u8], depth: usize, budget: &Budget) -> Result<Value, String> {
     budget.spend(size_of::<Value>())?;
     if depth == MAX_DEPTH {
@@ -234,7 +242,7 @@ fn proto_any_value(message: &[u8], depth: usize, budget: &Budget) -> Result<Valu
             1 => value.string().into(),
             2 => (value.int() != 0).into(),
             3 => (value.int() as i64).into(),
-            4 => f64::from_bits(value.int()).into(),
+            4 => double(f64::from_bits(value.int())),
             5 => {
                 let mut array = Vec::new();
                 protobuf::read_message(value.bytes(), |_, value| {

@@ -3,20 +3,21 @@
 
 //! Loki push API (`/loki/api/v1/push`), in protobuf (Promtail, Alloy, Vector) and JSON.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
 use log0_core::fast_json::infer_severity;
 use log0_core::types::severity_to_u8;
-use log0_core::{CellValue, ParsedRow};
+use log0_core::{CellValue, ParsedRow, free_name};
 use rayon::prelude::*;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use super::admission::{Body, Budget};
 use super::{content_type_has, protobuf, submit};
-use crate::gostring::take_go_string;
+use crate::gostring::{take_go_string, take_loose_string};
 use crate::server::{AppState, HttpError, now_ns};
 
 pub async fn push_handler(
@@ -141,21 +142,24 @@ fn parse_protobuf(body: &[u8], budget: &Budget) -> Result<Vec<Stream>, String> {
 fn parse_entry(message: &[u8], budget: &Budget) -> Result<Entry, String> {
     budget.spend(size_of::<Entry>())?;
     let mut entry = Entry {
-        ts_ns: 0,
+        ts_ns: now_ns(),
         line: String::new(),
         metadata: Vec::new(),
     };
     protobuf::read_message(message, |field, value| {
         match field {
-            1 => protobuf::read_message(value.bytes(), |field, value| {
-                let n = value.int() as i64;
-                match field {
-                    1 => entry.ts_ns += n.saturating_mul(1_000_000_000),
-                    2 => entry.ts_ns += n,
-                    _ => {}
-                }
-                Ok(())
-            })?,
+            1 => {
+                let (mut seconds, mut nanos) = (0, 0);
+                protobuf::read_message(value.bytes(), |field, value| {
+                    match field {
+                        1 => seconds = value.int() as i64,
+                        2 => nanos = value.int() as i64,
+                        _ => {}
+                    }
+                    Ok(())
+                })?;
+                entry.ts_ns = seconds.saturating_mul(1_000_000_000).saturating_add(nanos);
+            }
             2 => entry.line = value.string(),
             3 => {
                 let mut pair = (String::new(), String::new());
@@ -219,27 +223,25 @@ fn entry_row(stream: &str, labels: &Labels, entry: Entry) -> ParsedRow {
         .iter()
         .cloned()
         .chain(entry.metadata)
-        // `msg` is the line.
-        .map(|(k, v)| {
-            if k == "msg" {
-                ("msg_field".into(), v)
-            } else {
-                (k, v)
-            }
-        })
         .map(|(k, v)| (k, CellValue::Str(v)))
         .collect();
+    // `msg` is the line.
+    if let Some(i) = fields.iter().position(|(k, _)| k == "msg") {
+        fields[i].0 = free_name("msg", "_field", |n| fields.iter().any(|(k, _)| k == n));
+    }
 
     // What `| json` and `| logfmt` extract at query time in Loki is extracted here, so that
     // filters on it run on columns.
-    let given = fields.len();
-    for (mut name, value) in extract_fields(&entry.line) {
-        let taken = matches!(name.as_str(), "msg" | "ts" | "stream" | "severity");
-        if taken || fields[..given].iter().any(|(k, _)| *k == name) {
-            name.push_str("_extracted");
+    let mut extracted = extract_fields(&entry.line);
+    let given: HashSet<&str> = fields.iter().map(|(k, _)| k.as_str()).collect();
+    for i in 0..extracted.len() {
+        let name = extracted[i].0.as_str();
+        if matches!(name, "msg" | "ts" | "stream" | "severity") || given.contains(name) {
+            let taken = |n: &str| given.contains(n) || extracted.iter().any(|(k, _)| k == n);
+            extracted[i].0 = free_name(name, "_extracted", taken);
         }
-        fields.push((name, value));
     }
+    fields.extend(extracted);
 
     let level = LEVEL_FIELDS.into_iter().find_map(|name| {
         let extracted = format!("{name}_extracted");
@@ -336,7 +338,7 @@ fn parse_logfmt(line: &str) -> Option<Vec<(String, CellValue)>> {
         }
         let value;
         (value, rest) = if after.starts_with('"') {
-            let (text, after) = take_go_string(after).ok()?;
+            let (text, after) = take_loose_string(after).ok()?;
             (CellValue::Str(text), after)
         } else {
             let end = after.find(char::is_whitespace).unwrap_or(after.len());

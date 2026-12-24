@@ -19,9 +19,9 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use flate2::read::{MultiGzDecoder, ZlibDecoder};
-use log0_core::fast_json::{cell_to_ts_ns, parse_log_line_auto};
+use log0_core::fast_json::{infer_severity, parse_log_line_auto, parse_ndjson_line_fast};
 use log0_core::types::severity_to_u8;
-use log0_core::{CellValue, ParsedRow};
+use log0_core::{CellValue, LINE_FIELDS, ParsedRow, free_name};
 use rayon::prelude::*;
 use serde_json::Value;
 use serde_json::value::RawValue;
@@ -30,7 +30,7 @@ pub use admission::{Admission, MAX_BODY_BYTES};
 use admission::{Body, Budget};
 
 use crate::engine::Batch;
-use crate::server::{AppState, HttpError, now_ns};
+use crate::server::{AppState, HttpError};
 
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
@@ -255,63 +255,56 @@ async fn openobserve_multi_handler(
     ))
 }
 
+/// Shippers of plain files send the line as is, without a level.
+fn infer_missing_severity(row: &mut ParsedRow) {
+    if row.severity == 0 {
+        let line = LINE_FIELDS.iter().find_map(|name| {
+            row.fields.iter().find_map(|(k, v)| match v {
+                CellValue::Str(s) if k == name => Some(s),
+                _ => None,
+            })
+        });
+        row.severity = line.map_or(0, |line| infer_severity(line));
+    }
+}
+
 fn openobserve_row(
     json: &str,
     stream: &str,
     org: &str,
     budget: &Budget,
 ) -> Result<ParsedRow, String> {
-    let value = serde_json::from_str(budget.check_line(json)?)
-        .map_err(|e| format!("invalid OpenObserve entry: {e}"))?;
-    budget.accept(openobserve_value_to_row(value, stream, org)?)
-}
-
-fn openobserve_value_to_row(
-    val: Value,
-    default_stream: &str,
-    org: &str,
-) -> Result<ParsedRow, String> {
-    let map = match val {
-        Value::Object(m) => m,
-        _ => return Err("OpenObserve log entry must be a JSON object".into()),
-    };
-    let ts_ns = map
-        .get("_timestamp")
-        .or_else(|| map.get("@timestamp"))
-        .or_else(|| map.get("ts"))
-        .and_then(|v| cell_to_ts_ns(&CellValue::from_json(v.clone())))
-        .unwrap_or_else(now_ns);
-    // Enforce URL path-scoped stream and org (prevent body fields from spoofing tenant/stream).
-    let stream = default_stream.to_string();
-    let sev_str = map
-        .get("severity")
-        .or_else(|| map.get("level"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("info");
-    let severity = severity_to_u8(sev_str);
-
-    let mut fields = Vec::with_capacity(map.len() + 1);
-    fields.push(("org".to_string(), CellValue::Str(org.to_string())));
-    for (k, v) in map {
-        if matches!(
-            k.as_str(),
-            "_timestamp" | "@timestamp" | "ts" | "stream" | "org" | "severity" | "level"
-        ) {
-            continue;
-        }
-        let key = if k == "log" || k == "message" {
-            "msg".to_string()
-        } else {
-            k
-        };
-        fields.push((key, CellValue::from_json(v)));
+    let mut row = parse_ndjson_line_fast(budget.check_line(json)?)
+        .map_err(|e| format!("invalid OpenObserve entry, expected a JSON object: {e}"))?;
+    // The path decides the stream and the organization. Fields with these names are data.
+    if !row.stream.is_empty() {
+        let own = CellValue::Str(std::mem::take(&mut row.stream));
+        row.fields.push(("stream".into(), own));
     }
-    Ok(ParsedRow {
-        ts_ns,
-        stream,
-        severity,
-        fields,
-    })
+    row.stream = stream.to_string();
+    let has = |row: &ParsedRow, name: &str| row.fields.iter().any(|(k, _)| k == name);
+    if has(&row, "org") {
+        let free = free_name("org", "_field", |n| has(&row, n));
+        for (k, _) in row.fields.iter_mut().filter(|(k, _)| k == "org") {
+            k.clone_from(&free);
+        }
+    }
+    row.fields.push(("org".into(), CellValue::Str(org.into())));
+    infer_missing_severity(&mut row);
+    if row.severity == 0 {
+        row.severity = severity_to_u8("info");
+    }
+    if !has(&row, "msg") {
+        let line = ["message", "log"].into_iter().find(|name| has(&row, name));
+        for (k, _) in row
+            .fields
+            .iter_mut()
+            .filter(|(k, _)| Some(k.as_str()) == line)
+        {
+            *k = "msg".into();
+        }
+    }
+    budget.accept(row)
 }
 
 #[cfg(test)]
@@ -364,7 +357,8 @@ mod tests {
             "severity": "error",
             "log": "hello"
         });
-        let row = openobserve_value_to_row(spoofed, "prod/waf", "prod").unwrap();
+        let row =
+            openobserve_row(&spoofed.to_string(), "prod/waf", "prod", &Budget::new()).unwrap();
         assert_eq!(row.stream, "prod/waf");
         assert!(
             row.fields
@@ -372,5 +366,58 @@ mod tests {
                 .filter(|(k, _)| k == "org")
                 .all(|(_, v)| v.to_lossless_string() == "prod")
         );
+    }
+
+    #[test]
+    fn openobserve_keeps_every_field() {
+        let row = |json: &str| openobserve_row(json, "o/s", "o", &Budget::new()).unwrap();
+        let get = |row: &ParsedRow, name: &str| {
+            let mut found = row.fields.iter().filter(|(k, _)| k == name);
+            let value = found.next().map(|(_, v)| v.to_lossless_string());
+            assert!(found.next().is_none(), "duplicate {name}");
+            value.unwrap_or_default()
+        };
+        let r = row(
+            r#"{"timestamp":"2026-01-01T00:00:00Z","level":30,"stream":"x","log":"a","message":"an ERROR","org":"evil","org_field":1}"#,
+        );
+        assert_eq!((r.ts_ns, r.severity), (1_767_225_600_000_000_000, 5));
+        for (name, value) in [
+            ("level", "30"),
+            ("stream", "x"),
+            ("log", "a"),
+            ("msg", "an ERROR"),
+            ("org", "o"),
+            ("org_field", "1"),
+            ("org_field_field", "evil"),
+        ] {
+            assert_eq!(get(&r, name), value, "{name}");
+        }
+        let r = row(r#"{"severity":"verbose","log":"x"}"#);
+        assert_eq!((r.severity, get(&r, "severity")), (3, "verbose".into()));
+        assert_eq!(get(&r, "msg"), "x");
+    }
+
+    #[test]
+    fn severity_of_shipped_lines() {
+        let severity = |json: &str| {
+            let mut row = parse_log_line_auto(json).unwrap();
+            infer_missing_severity(&mut row);
+            row.severity
+        };
+        // Filebeat: `log` is an object, here with a misleading path.
+        let path = r#""log":{"file":{"path":"/var/log/error.log"}}"#;
+        assert_eq!(severity(&format!(r#"{{{path},"message":"all good"}}"#)), 3);
+        assert_eq!(severity(&format!(r#"{{{path}}}"#)), 3);
+        assert_eq!(severity(r#"{"log":{"level":"warn"},"message":"x"}"#), 4);
+        assert_eq!(severity(r#"{"log.level":"ERROR","message":"x"}"#), 5);
+        assert_eq!(
+            severity(r#"{"severity":"?","level":"debug","message":"x"}"#),
+            2
+        );
+        assert_eq!(
+            severity(r#"{"log":"{\"level\":\"info\",\"errors\":0}"}"#),
+            3
+        );
+        assert_eq!(severity(r#"{"n":1}"#), 0);
     }
 }

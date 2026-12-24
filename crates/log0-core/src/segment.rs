@@ -95,11 +95,28 @@ pub struct SegmentManifest {
 /// Column holding, as a JSON object, the fields beyond the per-segment column limit.
 pub const EXTRA_KV: &str = "extra_kv";
 
-/// Name under which a field is stored: names of the fixed envelope are taken.
-fn column_name(field: String) -> String {
-    match field.as_str() {
-        "ts" | "stream" | "severity" | EXTRA_KV => field + "_field",
-        _ => field,
+/// Names of the fixed envelope, which fields cannot have.
+fn is_reserved(field: &str) -> bool {
+    matches!(field, "ts" | "stream" | "severity" | EXTRA_KV)
+}
+
+/// `name` with `suffix`, repeated until the result is not `taken`.
+pub fn free_name(name: &str, suffix: &str, taken: impl Fn(&str) -> bool) -> String {
+    let mut name = format!("{name}{suffix}");
+    while taken(&name) {
+        name.push_str(suffix);
+    }
+    name
+}
+
+/// Renames the fields that have a reserved name, without hiding any other field.
+fn rename_reserved<T>(fields: &mut [T], name: impl Fn(&mut T) -> &mut String) {
+    for i in 0..fields.len() {
+        if is_reserved(name(&mut fields[i])) {
+            let names: HashSet<String> = fields.iter_mut().map(|f| name(f).clone()).collect();
+            let field = name(&mut fields[i]);
+            *field = free_name(field, "_field", |n| names.contains(n));
+        }
     }
 }
 
@@ -196,8 +213,9 @@ impl SegmentBuilder {
         ts_ns: i64,
         stream: &str,
         severity: u8,
-        fields: impl IntoIterator<Item = (String, CellValue)>,
+        mut fields: Vec<(String, CellValue)>,
     ) {
+        rename_reserved(&mut fields, |(name, _)| name);
         let row_idx = self.ts.len();
         let sid = self.intern_stream(stream);
         self.ts.push(ts_ns);
@@ -210,7 +228,6 @@ impl SegmentBuilder {
 
         let mut overflow: Option<serde_json::Map<String, serde_json::Value>> = None;
         for (name, val) in fields {
-            let name = column_name(name);
             if matches!(val, CellValue::Null) && !self.col_map.contains_key(&name) {
                 continue;
             }
@@ -868,9 +885,10 @@ impl SegmentReader {
                 manifest.version
             )));
         }
-        for col in manifest.columns.iter_mut().filter(|c| c.name != EXTRA_KV) {
-            col.name = column_name(std::mem::take(&mut col.name));
-        }
+        // Older segments can have any name. `EXTRA_KV` holds the fields beyond the limit there.
+        let mut columns: Vec<_> = manifest.columns.iter_mut().collect();
+        columns.retain(|c| c.name != EXTRA_KV);
+        rename_reserved(&mut columns, |c| &mut c.name);
         let local_data_path = seg_dir.join("data.l0b");
         let remote_ptr_path = seg_dir.join("remote.json");
         let data_backend = if local_data_path.exists() {

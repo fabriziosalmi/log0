@@ -391,17 +391,16 @@ fn parse_syslog_line(raw: &str) -> ParsedRow {
     let mut rest = raw.trim();
     if let Some(after_lt) = rest.strip_prefix('<')
         && let Some((pri_s, after_gt)) = after_lt.split_once('>')
+        && pri_s.bytes().all(|b| b.is_ascii_digit())
+        && let Some(pri) = pri_s.parse::<u8>().ok().filter(|&pri| pri < 192)
     {
-        if let Ok(pri) = pri_s.parse::<u8>() {
-            let sev_code = pri & 0x07;
-            severity = match sev_code {
-                0..=2 => severity_to_u8("fatal"),
-                3 => severity_to_u8("error"),
-                4 => severity_to_u8("warn"),
-                5..=6 => severity_to_u8("info"),
-                _ => severity_to_u8("debug"),
-            };
-        }
+        severity = match pri & 0x07 {
+            0..=2 => severity_to_u8("fatal"),
+            3 => severity_to_u8("error"),
+            4 => severity_to_u8("warn"),
+            5..=6 => severity_to_u8("info"),
+            _ => severity_to_u8("debug"),
+        };
         rest = after_gt.trim();
     }
     ParsedRow {

@@ -11,13 +11,12 @@ use axum::Json;
 use axum::extract::{Path as AxumPath, State};
 use axum::http::HeaderMap;
 use axum::response::IntoResponse;
-use log0_core::fast_json::{infer_severity, parse_log_line_auto};
-use log0_core::{CellValue, LINE_FIELDS};
+use log0_core::fast_json::parse_log_line_auto;
 use rayon::prelude::*;
 use serde_json::{Value, json};
 
 use super::admission::{Body, Budget};
-use super::submit_with;
+use super::{infer_missing_severity, submit_with};
 use crate::server::{AppState, HttpError};
 
 /// Clients refuse to talk to servers that do not send this header.
@@ -80,14 +79,7 @@ async fn bulk(
                 if row.stream.is_empty() {
                     row.stream.clone_from(&op.index);
                 }
-                if row.severity == 0 {
-                    // Shippers of plain files send the line as is, without a level.
-                    let line = row.fields.iter().find_map(|(k, v)| match v {
-                        CellValue::Str(s) if LINE_FIELDS.contains(&k.as_str()) => Some(s),
-                        _ => None,
-                    });
-                    row.severity = line.map_or(0, |line| infer_severity(line));
-                }
+                infer_missing_severity(&mut row);
                 budget.accept(row)
             })
             .collect();

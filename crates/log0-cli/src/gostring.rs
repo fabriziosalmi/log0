@@ -4,6 +4,15 @@
 /// Takes a Go string literal, `"..."` with escapes or a raw `` `...` ``, off the front of `s`. Loki
 /// label sets and LogQL use them.
 pub fn take_go_string(s: &str) -> Result<(String, &str), String> {
+    take(s, false)
+}
+
+/// Like `take_go_string`, but keeps escapes that Go does not have, as in `"C:\dir"`.
+pub fn take_loose_string(s: &str) -> Result<(String, &str), String> {
+    take(s, true)
+}
+
+fn take(s: &str, loose: bool) -> Result<(String, &str), String> {
     let s = s.trim_start();
     if let Some(raw) = s.strip_prefix('`') {
         let (lit, rest) = raw.split_once('`').ok_or("unterminated string")?;
@@ -38,12 +47,20 @@ pub fn take_go_string(s: &str) -> Result<(String, &str), String> {
                         // A byte, possibly one of several that make up a character.
                         out.push(code as u8);
                     } else {
-                        let c = char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER);
+                        let c = char::from_u32(code).ok_or("invalid escape in string")?;
                         out.extend(c.encode_utf8(&mut [0; 4]).as_bytes());
                     }
                     continue;
                 }
-                out.push(match escape {
+                if let b'0'..=b'7' = escape
+                    && let Some(octal) = body.get(i - 1..i + 2)
+                    && let Ok(byte) = u8::from_str_radix(octal, 8)
+                {
+                    i += 2;
+                    out.push(byte);
+                    continue;
+                }
+                let byte = match escape {
                     b'a' => 7,
                     b'b' => 8,
                     b'f' => 12,
@@ -51,8 +68,20 @@ pub fn take_go_string(s: &str) -> Result<(String, &str), String> {
                     b'r' => b'\r',
                     b't' => b'\t',
                     b'v' => 11,
-                    other => other,
-                });
+                    b'\\' | b'"' => escape,
+                    _ if loose => {
+                        out.push(b'\\');
+                        escape
+                    }
+                    _ => {
+                        let escape = String::from_utf8_lossy(&bytes[i - 1..]);
+                        let escape = escape.chars().next().unwrap_or_default();
+                        return Err(format!(
+                            "unknown escape \\{escape} in string: write \\\\{escape}, or use backquotes"
+                        ));
+                    }
+                };
+                out.push(byte);
             }
             b => out.push(b),
         }
@@ -70,6 +99,15 @@ mod tests {
         assert_eq!(take(r#" "a\"b\\" rest"#), ("a\"b\\".to_string(), " rest"));
         assert_eq!(take(r#""\u00e8\xc3\xa9\n\U0001F600è""#).0, "èé\n😀è");
         assert_eq!(take(r"`a\d+`|"), (r"a\d+".to_string(), "|"));
+        assert_eq!(take(r#""\101""#).0, "A");
+        assert_eq!(
+            take_loose_string(r#""C:\dir\new""#).unwrap().0,
+            "C:\\dir\new"
+        );
+        let unknown = [r#""\d""#, r#""\è""#, r#""\ud800""#, r#""\400""#, r#""\1""#];
+        for bad in unknown {
+            assert!(take_go_string(bad).is_err(), "{bad}");
+        }
         for bad in ["x", r#""a"#, r#""a\"#, r#""\u12"#, r#""\uè12""#, "`a"] {
             assert!(take_go_string(bad).is_err(), "{bad}");
         }
