@@ -688,3 +688,33 @@ fn renamed_fields_do_not_hide_others() {
         assert_eq!(row[name], value, "{name}");
     }
 }
+
+#[test]
+fn unreadable_segments_do_not_stop_the_others() {
+    let db = TestDb::new("unreadable");
+    for i in 0..5 {
+        let line = format!("{{\"ts\":{},\"n\":{i}}}\n", 1_767_225_600 + i);
+        db.ingest(line.as_bytes(), &IngestConfig::default());
+    }
+    let names = db.names();
+    let manifests: Vec<_> = names
+        .iter()
+        .map(|n| db.0.join(n).join("manifest.json"))
+        .collect();
+    std::fs::write(&manifests[0], "{").unwrap();
+    std::fs::remove_file(manifests[1].with_file_name("data.l0b")).unwrap();
+    std::fs::write(manifests[2].with_file_name("index.l0i"), "").unwrap();
+    let start = std::time::Instant::now();
+    let open = Database::open(&db.0).unwrap();
+    assert!(start.elapsed().as_secs() < 5);
+    assert_eq!(open.unreadable.len() + open.segments.len(), 5);
+    assert!(open.unreadable.len() >= 2, "{:?}", open.unreadable);
+    let readable = open.segments.len();
+    let rep = compact_segments(&db.0, 1000, i64::MAX, &IngestConfig::default()).unwrap();
+    assert_eq!((rep.segments_before, rep.segments_after), (readable, 1));
+    assert!(manifests[0].exists() && manifests[1].exists());
+    assert_eq!(
+        log0_core::prune_before(&db.0, 1).unwrap().segments_removed,
+        0
+    );
+}

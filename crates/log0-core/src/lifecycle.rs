@@ -11,7 +11,7 @@ use crate::ingest::IngestConfig;
 use crate::query::Database;
 use crate::segment::{EXTRA_KV, SegmentBuilder, SegmentError, SegmentManifest, SegmentReader};
 use crate::store::{
-    MaintenanceLock, empty_trash, list_segment_dirs, replace_segments, trash_segment,
+    MaintenanceLock, empty_trash_locked, list_segment_dirs, replace_segments, trash_segment,
 };
 use crate::time::format_rfc3339_ns;
 use crate::types::{CellValue, severity_to_u8};
@@ -38,6 +38,9 @@ pub struct InspectReport {
     pub total_disk_bytes: u64,
     pub bytes_per_row: f64,
     pub segments: Vec<SegmentInfo>,
+    /// Segments that cannot be read, with the reason.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unreadable: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -72,15 +75,15 @@ fn dir_disk_bytes(dir: &Path) -> u64 {
 }
 
 pub fn inspect_database(db_dir: &Path) -> Result<InspectReport, SegmentError> {
-    let dirs = list_segment_dirs(db_dir)?;
-    let mut segments = Vec::with_capacity(dirs.len());
+    let db = Database::open(db_dir)?;
+    let mut segments = Vec::with_capacity(db.segments.len());
     let mut total_rows: u64 = 0;
     let mut total_disk: u64 = 0;
 
-    for d in dirs {
-        let reader = SegmentReader::open(&d)?;
+    for reader in &db.segments {
+        let d = &reader.dir;
         let m = &reader.manifest;
-        let dbytes = dir_disk_bytes(&d);
+        let dbytes = dir_disk_bytes(d);
         total_rows += m.rows as u64;
         total_disk += dbytes;
         segments.push(SegmentInfo {
@@ -110,6 +113,11 @@ pub fn inspect_database(db_dir: &Path) -> Result<InspectReport, SegmentError> {
         total_disk_bytes: total_disk,
         bytes_per_row: (total_disk as f64) / (total_rows.max(1) as f64),
         segments,
+        unreadable: db
+            .unreadable
+            .iter()
+            .map(|(dir, e)| format!("{}: {e}", dir.display()))
+            .collect(),
     })
 }
 
@@ -196,7 +204,7 @@ pub fn compact_segments(
     max_span_ns: i64,
     cfg: &IngestConfig,
 ) -> Result<CompactReport, SegmentError> {
-    let _lock = MaintenanceLock::acquire(db_dir)?;
+    let lock = MaintenanceLock::acquire(db_dir)?;
     let disk_bytes = || -> Result<u64, SegmentError> {
         let dirs = list_segment_dirs(db_dir)?;
         Ok(dirs.iter().map(|d| dir_disk_bytes(d)).sum())
@@ -236,6 +244,8 @@ pub fn compact_segments(
             Err(e) => _ = first_err.get_or_insert(e),
         }
     }
+    // What cannot be deleted now is not an error here: it stays for the next time.
+    let _ = empty_trash_locked(db_dir, &lock);
     if let Some(e) = first_err {
         return Err(e);
     }
@@ -288,11 +298,14 @@ fn merge_segments(
 /// The S3 objects of offloaded segments are deleted too. If that fails, the segments are gone
 /// for queries, and the next call tries again.
 pub fn prune_before(db_dir: &Path, cutoff_ts_ns: i64) -> Result<PruneReport, SegmentError> {
-    let _lock = MaintenanceLock::acquire(db_dir)?;
+    let lock = MaintenanceLock::acquire(db_dir)?;
     let mut report = PruneReport::default();
     for dir in list_segment_dirs(db_dir)? {
-        let raw = std::fs::read(dir.join("manifest.json"))?;
-        let manifest: SegmentManifest = serde_json::from_slice(&raw)?;
+        // The age of a damaged segment is unknown. `Database` reports it.
+        let Ok(manifest) = SegmentManifest::read(&dir) else {
+            report.segments_remaining += 1;
+            continue;
+        };
         if manifest.max_ts_ns < cutoff_ts_ns {
             report.rows_removed += manifest.rows as u64;
             report.bytes_freed += dir_disk_bytes(&dir);
@@ -306,8 +319,8 @@ pub fn prune_before(db_dir: &Path, cutoff_ts_ns: i64) -> Result<PruneReport, Seg
             report.segments_remaining += 1;
         }
     }
-    let (pending, error) = empty_trash(db_dir)?;
-    report.s3_deletes_pending = pending;
-    report.s3_error = error.map(|e| e.to_string());
+    let trash = empty_trash_locked(db_dir, &lock)?;
+    report.s3_deletes_pending = trash.left;
+    report.s3_error = trash.error.map(|e| e.to_string());
     Ok(report)
 }

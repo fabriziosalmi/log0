@@ -12,13 +12,13 @@
 //!   once the replaced segments are deleted.
 
 use std::collections::HashSet;
-use std::fs::{self, File};
+use std::fs::{self, File, TryLockError};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::s3::delete_remote_data;
+use crate::s3::{REMOTE, delete_remote_data, remote_pointer};
 use crate::segment::{SegmentBuilder, SegmentError, SegmentManifest};
 
 const REPLACES: &str = "replaces.json";
@@ -177,24 +177,105 @@ pub(crate) fn trash_segment(db_dir: &Path, seg_dir: &Path) -> Result<(), Segment
     Ok(())
 }
 
-/// Deletes trashed segments, including their S3 objects. Those whose object cannot be deleted
-/// now stay for the next call: their directory is the only record of the object. Returns their
-/// number, and why the last one stayed.
-pub(crate) fn empty_trash(db_dir: &Path) -> Result<(usize, Option<SegmentError>), SegmentError> {
-    let (mut left, mut error) = (0, None);
-    for (name, path) in list_dirs(db_dir)? {
-        if name.starts_with(TRASH_PREFIX) {
-            match delete_remote_data(&path) {
-                Ok(()) => fs::remove_dir_all(&path)?,
-                Err(e) => (left, error) = (left + 1, Some(e)),
-            }
-        }
-    }
-    Ok((left, error))
+/// How long the S3 objects of removed segments are kept while the database is being served, for
+/// the queries that started before. Local files need no such care: open ones stay readable.
+const REMOTE_GRACE: Duration = Duration::from_secs(300);
+
+/// S3 objects left to delete by `empty_trash`.
+#[derive(Debug, Default)]
+pub struct Trash {
+    pub left: usize,
+    /// Why, unless they are only waiting for running queries.
+    pub error: Option<SegmentError>,
 }
 
-/// Hides a segment atomically, then deletes its files.
+/// Deletes removed segments, including their S3 objects. Those whose object cannot be deleted
+/// now stay for the next call: their directory is the only record of the object.
+pub fn empty_trash(db_dir: &Path) -> Result<Trash, SegmentError> {
+    let is_trash = |(name, _): &(String, PathBuf)| name.starts_with(TRASH_PREFIX);
+    if !list_dirs(db_dir)?.iter().any(is_trash) {
+        return Ok(Trash::default());
+    }
+    empty_trash_locked(db_dir, &MaintenanceLock::acquire(db_dir)?)
+}
+
+pub(crate) fn empty_trash_locked(
+    db_dir: &Path,
+    _lock: &MaintenanceLock,
+) -> Result<Trash, SegmentError> {
+    let mut trash = Trash::default();
+    let mut offline = false;
+    let min_age = match is_served(db_dir)? {
+        true => REMOTE_GRACE,
+        false => Duration::ZERO,
+    };
+    for (name, path) in list_dirs(db_dir)? {
+        let Some(id) = name.strip_prefix(TRASH_PREFIX) else {
+            continue;
+        };
+        if remote_pointer(&path).is_some() {
+            if offline || age_of(id) < min_age {
+                trash.left += 1;
+                continue;
+            }
+            if let Err(e) = delete_remote_data(&path) {
+                // Without a connection each of the others would take as long to fail.
+                offline = matches!(e, SegmentError::Io(_));
+                trash.left += 1;
+                trash.error = Some(e);
+                continue;
+            }
+        }
+        fs::remove_dir_all(&path)?;
+    }
+    Ok(trash)
+}
+
+/// Time since `unique_dir` made a name that ends in `id`.
+fn age_of(id: &str) -> Duration {
+    let nanos = id.split('_').next().and_then(|n| n.parse().ok());
+    let created = UNIX_EPOCH + Duration::from_nanos(nanos.unwrap_or(0));
+    created.elapsed().unwrap_or_default()
+}
+
+const SERVE_LOCK: &str = "serve.lock";
+
+/// Marks the database as served by this process until the returned file is dropped. `None` if
+/// another one serves it: two would replay each other's write-ahead log.
+pub fn lock_for_serving(db_dir: &Path) -> Result<Option<File>, SegmentError> {
+    // `is_served` takes the lock for an instant.
+    for _ in 0..20 {
+        if let Some(file) = try_serve_lock(db_dir)? {
+            return Ok(Some(file));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Ok(None)
+}
+
+fn try_serve_lock(db_dir: &Path) -> Result<Option<File>, SegmentError> {
+    let file = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(db_dir.join(SERVE_LOCK))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(e)) => Err(e.into()),
+    }
+}
+
+fn is_served(db_dir: &Path) -> Result<bool, SegmentError> {
+    Ok(try_serve_lock(db_dir)?.is_none())
+}
+
+/// Hides a segment atomically, then deletes its files. If it may have an S3 object, that is left
+/// to `empty_trash`.
 pub(crate) fn remove_segment(db_dir: &Path, seg_dir: &Path) -> Result<(), SegmentError> {
+    if remote_pointer(seg_dir).is_some() {
+        return trash_segment(db_dir, seg_dir);
+    }
     let tmp = unique_dir(db_dir, "tmp_del_");
     fs::rename(seg_dir, &tmp)?;
     sync_dir(db_dir)?;
@@ -225,6 +306,11 @@ impl MaintenanceLock {
         for (name, path) in list_dirs(db_dir)? {
             if !is_tmp(&name) {
                 finish_replacement(db_dir, &path)?;
+                // An archival that stopped before removing the local copy.
+                let data = path.join("data.l0b");
+                if path.join(REMOTE).exists() && data.exists() {
+                    fs::remove_file(data)?;
+                }
             } else if !name.starts_with(TRASH_PREFIX) && is_stale(&path) {
                 fs::remove_dir_all(&path)?;
             }

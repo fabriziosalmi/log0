@@ -135,6 +135,13 @@ pub fn export_to_openobserve(
     let host_port = parse_http_host_port(openobserve_url)?;
     let auth_header = resolve_openobserve_basic_auth()?;
     let db = Database::open(db_dir)?;
+    if let Some((dir, e)) = db.unreadable.first() {
+        return Err(format!(
+            "nothing was exported: {} cannot be read: {e}",
+            dir.display()
+        )
+        .into());
+    }
     let batch_cap = batch_rows.max(1);
 
     let mut rows_exported = 0u64;

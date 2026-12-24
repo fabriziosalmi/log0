@@ -232,9 +232,10 @@ pub fn recover(db_dir: &Path, cfg: &IngestConfig) -> Result<Recovery, SegmentErr
     let mut stored = HashSet::new();
     if !ids.is_empty() {
         for dir in list_segment_dirs(db_dir)? {
-            let raw = fs::read(dir.join("manifest.json"))?;
-            let manifest: SegmentManifest = serde_json::from_slice(&raw)?;
-            stored.extend(manifest.wal_ids);
+            // If the manifest is damaged, the log has the only readable copy of the rows.
+            if let Ok(manifest) = SegmentManifest::read(&dir) {
+                stored.extend(manifest.wal_ids);
+            }
         }
     }
     for id in ids {

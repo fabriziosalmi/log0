@@ -1,0 +1,208 @@
+// SPDX-FileCopyrightText: 2026 Fabrizio Salmi <https://github.com/fabriziosalmi>
+// SPDX-License-Identifier: Apache-2.0
+
+//! Every S3 object must be deleted with its segment, also after crashes and outages. A test of
+//! its own because the credentials come from the environment.
+
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use log0_core::{
+    Database, IngestConfig, QueryOptions, QueryOutput, archive_segments_to_s3, compact_segments,
+    empty_trash, ingest_ndjson_reader, lock_for_serving, prune_before,
+};
+
+const OK: usize = 0;
+/// Stores the object, then drops the connection.
+const LOSE_RESPONSE: usize = 1;
+/// Accepts connections and closes them.
+const DOWN: usize = 2;
+
+#[derive(Default)]
+struct FakeS3 {
+    objects: Mutex<BTreeMap<String, Vec<u8>>>,
+    mode: AtomicUsize,
+    connections: AtomicUsize,
+}
+
+impl FakeS3 {
+    fn start() -> (Arc<Self>, String) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let s3 = Arc::new(Self::default());
+        let server = s3.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                server.connections.fetch_add(1, Ordering::SeqCst);
+                let mode = server.mode.load(Ordering::SeqCst);
+                if mode == DOWN {
+                    continue;
+                }
+                let mut stream = stream.unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut head = Vec::new();
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    head.push(line.trim().to_ascii_lowercase());
+                }
+                let header = |name: &str| head.iter().find_map(|l| l.strip_prefix(name));
+                let len = header("content-length: ").map_or(0, |v| v.parse().unwrap());
+                let mut body = vec![0; len];
+                reader.read_exact(&mut body).unwrap();
+                let mut request = head[0].split(' ');
+                let (method, path) = (request.next().unwrap(), request.next().unwrap());
+                let mut objects = server.objects.lock().unwrap();
+                let content = match method {
+                    "put" => {
+                        objects.insert(path.to_string(), body);
+                        Vec::new()
+                    }
+                    "delete" => {
+                        objects.remove(path);
+                        Vec::new()
+                    }
+                    _ => {
+                        let range = header("range: bytes=").unwrap();
+                        let (from, to) = range.split_once('-').unwrap();
+                        let (from, to): (usize, usize) =
+                            (from.parse().unwrap(), to.parse().unwrap());
+                        objects[path][from..=to].to_vec()
+                    }
+                };
+                if mode == LOSE_RESPONSE {
+                    continue;
+                }
+                let status = if method == "get" { 206 } else { 200 };
+                let head = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    content.len()
+                );
+                stream.write_all(head.as_bytes()).unwrap();
+                stream.write_all(&content).unwrap();
+            }
+        });
+        (s3, endpoint)
+    }
+
+    fn count(&self) -> usize {
+        self.objects.lock().unwrap().len()
+    }
+
+    fn set(&self, mode: usize) {
+        self.mode.store(mode, Ordering::SeqCst);
+    }
+}
+
+struct TestDb(PathBuf);
+
+impl TestDb {
+    fn new(name: &str, segments: i64) -> Self {
+        let dir = std::env::temp_dir().join(format!("log0-s3-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for i in 0..segments {
+            let line = format!("{{\"ts\":{},\"n\":{i}}}\n", 1_767_225_600 + i);
+            ingest_ndjson_reader(&mut line.as_bytes(), &dir, &IngestConfig::default()).unwrap();
+        }
+        Self(dir)
+    }
+
+    fn count(&self) -> u64 {
+        let db = Database::open(&self.0).unwrap();
+        assert!(db.unreadable.is_empty());
+        match db
+            .execute_query("n>=0 | count", QueryOptions::default())
+            .unwrap()
+            .0
+        {
+            QueryOutput::Count { count } => count,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn files(&self, name: &str) -> Vec<PathBuf> {
+        let dirs = std::fs::read_dir(&self.0)
+            .unwrap()
+            .map(|e| e.unwrap().path());
+        dirs.map(|d| d.join(name)).filter(|p| p.exists()).collect()
+    }
+}
+
+impl Drop for TestDb {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn objects_go_away_with_their_segments() {
+    // Safety: this is the only test here, so no other thread reads the environment.
+    unsafe {
+        std::env::set_var("LOG0_S3_ACCESS_KEY_ID", "id");
+        std::env::set_var("LOG0_S3_SECRET_ACCESS_KEY", "secret");
+    }
+    let (s3, endpoint) = FakeS3::start();
+    let archive = |db: &Path| archive_segments_to_s3(db, &endpoint, "r", "b", "p", 0);
+    let compact = |db: &Path| compact_segments(db, 1000, i64::MAX, &IngestConfig::default());
+
+    // The upload succeeds, but the process never knows. Then the segment is merged.
+    let db = TestDb::new("lost", 2);
+    s3.set(LOSE_RESPONSE);
+    assert!(archive(&db.0).is_err());
+    assert_eq!((s3.count(), db.count()), (1, 2));
+    s3.set(OK);
+    assert_eq!(compact(&db.0).unwrap().segments_after, 1);
+    assert_eq!((s3.count(), db.count()), (0, 2));
+
+    // The process stops before deleting the local copy.
+    let db = TestDb::new("half", 2);
+    let local = db.files("data.l0b");
+    let copies: Vec<_> = local.iter().map(|p| std::fs::read(p).unwrap()).collect();
+    assert_eq!(archive(&db.0).unwrap().segments_archived, 2);
+    for (path, data) in local.iter().zip(&copies) {
+        std::fs::write(path, data).unwrap();
+    }
+    assert_eq!(compact(&db.0).unwrap().segments_after, 2);
+    assert!(db.files("data.l0b").is_empty());
+    assert_eq!((s3.count(), db.count()), (2, 2));
+
+    // While S3 is down, one attempt is enough to know.
+    s3.set(DOWN);
+    let before = s3.connections.load(Ordering::SeqCst);
+    let rep = prune_before(&db.0, i64::MAX).unwrap();
+    assert_eq!((rep.segments_removed, rep.s3_deletes_pending), (2, 2));
+    assert!(rep.s3_error.is_some());
+    assert_eq!(s3.connections.load(Ordering::SeqCst) - before, 1);
+    assert_eq!((s3.count(), db.count()), (2, 0));
+    s3.set(OK);
+    let trash = empty_trash(&db.0).unwrap();
+    assert_eq!((trash.left, s3.count()), (0, 0));
+
+    // A server may still be reading the objects.
+    let db = TestDb::new("served", 1);
+    archive(&db.0).unwrap();
+    let snapshot = Database::open(&db.0).unwrap();
+    let serving = lock_for_serving(&db.0).unwrap().unwrap();
+    assert!(lock_for_serving(&db.0).unwrap().is_none());
+    let rep = prune_before(&db.0, i64::MAX).unwrap();
+    assert_eq!((rep.s3_deletes_pending, rep.s3_error), (1, None));
+    let count = snapshot.execute_query("n>=0 | count", QueryOptions::default());
+    assert!(matches!(count.unwrap().0, QueryOutput::Count { count: 1 }));
+    // Later.
+    let trash = db
+        .files("remote.json")
+        .remove(0)
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    std::fs::rename(&trash, db.0.join("tmp_trash_1_2_3")).unwrap();
+    assert_eq!((empty_trash(&db.0).unwrap().left, s3.count()), (0, 0));
+    drop(serving);
+}

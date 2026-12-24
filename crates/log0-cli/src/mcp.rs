@@ -164,14 +164,20 @@ fn handle_tool_call(db_dir: &Path, req_id: Value, params: &Value) -> Value {
                 .and_then(|db| {
                     let t0 = Instant::now();
                     let (output, stats) = db.execute_query(q, QueryOptions::default())?;
-                    Ok(json!({
+                    let mut result = json!({
                         "query": q,
                         "query_ms": (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0,
                         "blocks_scanned": stats.blocks_scanned,
                         "blocks_total": stats.blocks_total,
                         "bytes_read": stats.bytes_read,
                         "output": output
-                    }))
+                    });
+                    if !db.unreadable.is_empty() {
+                        let n = db.unreadable.len();
+                        result["warning"] =
+                            format!("{n} segments cannot be read: rows are missing").into();
+                    }
+                    Ok(result)
                 })
                 .map_err(|e| e.to_string())
         }
