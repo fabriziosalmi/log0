@@ -4,9 +4,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
@@ -21,9 +21,9 @@ use log0_core::ql::CmpOp;
 use log0_core::time::{epoch_f64_to_ns, epoch_to_ns, parse_rfc3339_ns};
 use log0_core::types::severity_to_u8;
 use log0_core::{
-    CellValue, CompressionCodec, Database, IngestConfig, OutputStage, Predicate, QueryOptions,
-    QueryOutput, QueryPlan, RowOrder, SegmentBuilder, SegmentReader, compact_segments,
-    count_compactable, parse_query,
+    CellValue, CompactReport, CompressionCodec, DEFAULT_MAX_SPAN_NS, Database, IngestConfig,
+    MaintenanceLock, OutputStage, Predicate, QueryOptions, QueryOutput, QueryPlan, RowOrder,
+    SegmentBuilder, SegmentError, compact_segments, count_compactable, parse_query, write_segment,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -62,7 +62,6 @@ struct IngestRow {
 enum FlusherMsg {
     Batch(Vec<IngestRow>),
     Flush(oneshot::Sender<Result<usize, String>>),
-    Compact(oneshot::Sender<Result<log0_core::CompactReport, String>>),
 }
 
 struct Metrics {
@@ -96,7 +95,8 @@ impl Metrics {
 }
 
 struct AppState {
-    db: Arc<RwLock<Database>>,
+    store: Arc<Store>,
+    compactor: Compactor,
     tx: mpsc::Sender<FlusherMsg>,
     metrics: Arc<Metrics>,
     peers: Vec<String>,
@@ -112,123 +112,130 @@ fn now_ns() -> i64 {
         .unwrap_or(0)
 }
 
-fn next_seg_index(db_dir: &Path) -> usize {
-    let mut max_idx: Option<usize> = None;
-    if let Ok(entries) = fs::read_dir(db_dir) {
-        for e in entries.flatten() {
-            let s = e.file_name().to_string_lossy().to_string();
-            if let Some(rest) = s.strip_prefix("seg_")
-                && let Ok(idx) = rest.parse::<usize>()
-            {
-                max_idx = Some(max_idx.map_or(idx, |m| m.max(idx)));
+/// The segments being served. Queries work on a snapshot, so they neither block nor are blocked
+/// by flushes and compactions.
+struct Store {
+    dir: PathBuf,
+    current: RwLock<Arc<Database>>,
+    /// Orders refreshes, so that an older listing never overwrites a newer one.
+    refreshing: Mutex<()>,
+}
+
+impl Store {
+    fn open(dir: PathBuf) -> Result<Self, SegmentError> {
+        Ok(Self {
+            current: RwLock::new(Arc::new(Database::open(&dir)?)),
+            refreshing: Mutex::new(()),
+            dir,
+        })
+    }
+
+    fn snapshot(&self) -> Arc<Database> {
+        self.current
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Picks up segments added, merged, archived, or removed by this or any other process.
+    fn refresh(&self) -> Result<(), SegmentError> {
+        let _guard = self
+            .refreshing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let next = Arc::new(self.snapshot().refreshed(&self.dir)?);
+        *self.current.write().unwrap_or_else(PoisonError::into_inner) = next;
+        Ok(())
+    }
+}
+
+/// Background compaction settings.
+struct Compactor {
+    target_rows: usize,
+    ingest: IngestConfig,
+}
+
+impl Compactor {
+    fn run(&self, store: &Store, metrics: &Metrics) -> Result<CompactReport, String> {
+        let res = compact_segments(
+            &store.dir,
+            self.target_rows,
+            DEFAULT_MAX_SPAN_NS,
+            &self.ingest,
+        );
+        let refreshed = store.refresh();
+        let res = res.and_then(|rep| refreshed.map(|()| rep));
+        match &res {
+            Ok(rep) if rep.rows_compacted > 0 => {
+                metrics.compactions_total.fetch_add(1, Ordering::Relaxed);
             }
+            Ok(_) => {}
+            Err(_) => _ = metrics.compact_errors.fetch_add(1, Ordering::Relaxed),
+        }
+        res.map_err(|e| format!("compact failed: {e}"))
+    }
+}
+
+async fn run_auto_compaction(state: Arc<AppState>, interval: Duration, min_segments: usize) {
+    loop {
+        tokio::time::sleep(interval).await;
+        let state = state.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            let compactor = &state.compactor;
+            let small = count_compactable(
+                &state.store.snapshot(),
+                compactor.target_rows,
+                DEFAULT_MAX_SPAN_NS,
+            );
+            if small >= min_segments.max(2) {
+                compactor.run(&state.store, &state.metrics)?;
+            }
+            Ok::<_, String>(())
+        })
+        .await;
+        if let Ok(Err(e)) = res {
+            eprintln!("[log0 serve] auto-compact error: {e}");
         }
     }
-    max_idx.map_or(0, |m| m + 1)
 }
 
 fn flush_builder(
-    builder: SegmentBuilder,
-    db_dir: &Path,
-    seg_idx: &mut usize,
-    db: &Arc<RwLock<Database>>,
-    metrics: &Arc<Metrics>,
+    builder: &mut SegmentBuilder,
+    store: &Store,
+    metrics: &Metrics,
+    cfg: &IngestConfig,
 ) -> Result<usize, String> {
-    let res = write_segment(builder, db_dir, seg_idx, db, metrics);
+    let rows = builder.len();
+    if rows == 0 {
+        return Ok(0);
+    }
+    let res = write_segment(&store.dir, builder);
     if res.is_err() {
         metrics.flush_errors.fetch_add(1, Ordering::Relaxed);
     }
-    res
-}
-
-fn write_segment(
-    builder: SegmentBuilder,
-    db_dir: &Path,
-    seg_idx: &mut usize,
-    db: &Arc<RwLock<Database>>,
-    metrics: &Arc<Metrics>,
-) -> Result<usize, String> {
-    let nrows = builder.len();
-    if nrows == 0 {
-        return Ok(0);
-    }
-    // Another process (e.g. `log0 ingest`) may have added segments since the last flush.
-    let idx = (*seg_idx).max(next_seg_index(db_dir));
-    *seg_idx = idx + 1;
-    let tmp_dir = db_dir.join(format!("tmp_seg_{idx:06}"));
-    let final_dir = db_dir.join(format!("seg_{idx:06}"));
-
-    builder
-        .flush(&tmp_dir)
-        .map_err(|e| format!("segment flush failed: {e}"))?;
-    fs::rename(&tmp_dir, &final_dir).map_err(|e| format!("segment rename failed: {e}"))?;
-    let reader =
-        SegmentReader::open(&final_dir).map_err(|e| format!("segment open failed: {e}"))?;
-    {
-        let mut guard = db
-            .write()
-            .map_err(|_| "db write lock poisoned".to_string())?;
-        guard.segments.push(reader);
-    }
+    res.map_err(|e| format!("segment flush failed: {e}"))?;
+    *builder = cfg.new_builder();
     metrics.flushed_segments.fetch_add(1, Ordering::Relaxed);
-    Ok(nrows)
+    store
+        .refresh()
+        .map_err(|e| format!("segment open failed: {e}"))?;
+    Ok(rows)
 }
 
-fn run_compaction_and_reload(
-    db_dir: &Path,
-    db: &Arc<RwLock<Database>>,
-    metrics: &Arc<Metrics>,
-    target_rows: usize,
-    codec: CompressionCodec,
-    zstd_level: i32,
-) -> Result<log0_core::CompactReport, String> {
-    let cfg = IngestConfig {
-        max_segment_rows: target_rows,
-        block_rows: 65_536,
-        codec,
-        zstd_level,
-        max_columns: 256,
-    };
-    let rep =
-        compact_segments(db_dir, target_rows, &cfg).map_err(|e| format!("compact failed: {e}"))?;
-    let reloaded = Database::open(db_dir).map_err(|e| format!("db reload failed: {e}"))?;
-    {
-        let mut guard = db
-            .write()
-            .map_err(|_| "db write lock poisoned".to_string())?;
-        *guard = reloaded;
-    }
-    if rep.segments_after < rep.segments_before {
-        metrics.compactions_total.fetch_add(1, Ordering::Relaxed);
-    }
-    Ok(rep)
-}
-
-#[allow(clippy::too_many_arguments)]
 async fn run_flusher(
     mut rx: mpsc::Receiver<FlusherMsg>,
-    db_dir: PathBuf,
-    db: Arc<RwLock<Database>>,
+    store: Arc<Store>,
     metrics: Arc<Metrics>,
-    max_buffer_rows: usize,
     flush_secs: u64,
-    codec: CompressionCodec,
-    zstd_level: i32,
-    compact_interval_secs: u64,
-    compact_min_segments: usize,
-    compact_target_rows: usize,
+    cfg: IngestConfig,
 ) {
-    let mut seg_idx = next_seg_index(&db_dir);
-    let mut builder = SegmentBuilder::new(max_buffer_rows, 65_536, codec, zstd_level, 256);
+    let mut builder = cfg.new_builder();
     let mut ticker = tokio::time::interval(Duration::from_secs(flush_secs.max(1)));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-
-    let compact_enabled = compact_interval_secs > 0;
-    let mut compact_ticker =
-        tokio::time::interval(Duration::from_secs(compact_interval_secs.max(1)));
-    compact_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    // Skip immediate first tick at t=0
-    compact_ticker.tick().await;
+    // Encoding and fsync are blocking.
+    let flush = |builder: &mut SegmentBuilder| {
+        tokio::task::block_in_place(|| flush_builder(builder, &store, &metrics, &cfg))
+    };
 
     loop {
         tokio::select! {
@@ -237,94 +244,29 @@ async fn run_flusher(
                     Some(FlusherMsg::Batch(rows)) => {
                         for row in rows {
                             builder.push_row(row.ts_ns, &row.stream, row.severity, row.fields);
-                            if builder.len() >= max_buffer_rows {
-                                let to_flush = std::mem::replace(
-                                    &mut builder,
-                                    SegmentBuilder::new(max_buffer_rows, 65_536, codec, zstd_level, 256),
-                                );
-                                if let Err(e) = flush_builder(to_flush, &db_dir, &mut seg_idx, &db, &metrics) {
-                                    eprintln!("[log0 serve] flush error: {e}");
-                                }
-                            }
+                        }
+                        if builder.len() >= cfg.max_segment_rows
+                            && let Err(e) = flush(&mut builder)
+                        {
+                            eprintln!("[log0 serve] flush error: {e}");
                         }
                     }
-                    Some(FlusherMsg::Flush(reply)) => {
-                        let res = if builder.is_empty() {
-                            Ok(0)
-                        } else {
-                            let to_flush = std::mem::replace(
-                                &mut builder,
-                                SegmentBuilder::new(max_buffer_rows, 65_536, codec, zstd_level, 256),
-                            );
-                            flush_builder(to_flush, &db_dir, &mut seg_idx, &db, &metrics)
-                        };
-                        let _ = reply.send(res);
-                    }
-                    Some(FlusherMsg::Compact(reply)) => {
-                        if !builder.is_empty() {
-                            let to_flush = std::mem::replace(
-                                &mut builder,
-                                SegmentBuilder::new(max_buffer_rows, 65_536, codec, zstd_level, 256),
-                            );
-                            if let Err(e) =
-                                flush_builder(to_flush, &db_dir, &mut seg_idx, &db, &metrics)
-                            {
-                                let _ = reply.send(Err(format!("pre-compact flush failed: {e}")));
-                                continue;
-                            }
-                        }
-                        let res = run_compaction_and_reload(
-                            &db_dir,
-                            &db,
-                            &metrics,
-                            compact_target_rows,
-                            codec,
-                            zstd_level,
-                        );
-                        if res.is_err() {
-                            metrics.compact_errors.fetch_add(1, Ordering::Relaxed);
-                        }
-                        seg_idx = next_seg_index(&db_dir);
-                        let _ = reply.send(res);
-                    }
+                    Some(FlusherMsg::Flush(reply)) => _ = reply.send(flush(&mut builder)),
                     None => {
-                        if !builder.is_empty() {
-                            let _ = flush_builder(builder, &db_dir, &mut seg_idx, &db, &metrics);
+                        if let Err(e) = flush(&mut builder) {
+                            eprintln!("[log0 serve] final flush error: {e}");
                         }
                         break;
                     }
                 }
             }
             _ = ticker.tick() => {
-                if !builder.is_empty() {
-                    let to_flush = std::mem::replace(
-                        &mut builder,
-                        SegmentBuilder::new(max_buffer_rows, 65_536, codec, zstd_level, 256),
-                    );
-                    if let Err(e) = flush_builder(to_flush, &db_dir, &mut seg_idx, &db, &metrics) {
-                        eprintln!("[log0 serve] periodic flush error: {e}");
-                    }
+                if let Err(e) = flush(&mut builder) {
+                    eprintln!("[log0 serve] periodic flush error: {e}");
                 }
-            }
-            _ = compact_ticker.tick(), if compact_enabled => {
-                let small = db
-                    .read()
-                    .map(|d| count_compactable(&d, compact_target_rows))
-                    .unwrap_or(0);
-                if small >= compact_min_segments.max(2) {
-                    if let Err(e) = run_compaction_and_reload(
-                        &db_dir,
-                        &db,
-                        &metrics,
-                        compact_target_rows,
-                        codec,
-                        zstd_level,
-                    ) {
-                        metrics.compact_errors.fetch_add(1, Ordering::Relaxed);
-                        eprintln!("[log0 serve] auto-compact error: {e}");
-                    } else {
-                        seg_idx = next_seg_index(&db_dir);
-                    }
+                // Changes made by other processes.
+                if let Err(e) = tokio::task::block_in_place(|| store.refresh()) {
+                    eprintln!("[log0 serve] refresh error: {e}");
                 }
             }
         }
@@ -340,7 +282,7 @@ async fn health() -> &'static str {
 }
 
 async fn metrics_handler(State(state): State<Arc<AppState>>) -> String {
-    let segs = state.db.read().map(|d| d.segments.len()).unwrap_or(0);
+    let segs = state.store.snapshot().segments.len();
     format!(
         "# TYPE log0_ingested_rows_total counter\n\
          log0_ingested_rows_total {}\n\
@@ -987,36 +929,35 @@ async fn otlp_logs_handler(
     Ok((StatusCode::OK, "{}\n".into()))
 }
 
-async fn flush_handler(
-    State(state): State<Arc<AppState>>,
-) -> Result<(StatusCode, String), (StatusCode, String)> {
+async fn flush_buffer(state: &AppState) -> Result<usize, (StatusCode, String)> {
     let (reply_tx, reply_rx) = oneshot::channel();
     state
         .tx
         .send(FlusherMsg::Flush(reply_tx))
         .await
         .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "flusher closed".into()))?;
-    let flushed = reply_rx
+    reply_rx
         .await
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "flusher dropped".into()))?
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))
+}
+
+async fn flush_handler(
+    State(state): State<Arc<AppState>>,
+) -> Result<(StatusCode, String), (StatusCode, String)> {
+    let flushed = flush_buffer(&state).await?;
     Ok((StatusCode::OK, format!("{{\"flushed_rows\":{flushed}}}\n")))
 }
 
 async fn compact_handler(
     State(state): State<Arc<AppState>>,
-) -> Result<Json<log0_core::CompactReport>, (StatusCode, String)> {
-    let (reply_tx, reply_rx) = oneshot::channel();
-    state
-        .tx
-        .send(FlusherMsg::Compact(reply_tx))
+) -> Result<Json<CompactReport>, (StatusCode, String)> {
+    flush_buffer(&state).await?;
+    tokio::task::spawn_blocking(move || state.compactor.run(&state.store, &state.metrics))
         .await
-        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "flusher closed".into()))?;
-    let rep = reply_rx
-        .await
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "flusher dropped".into()))?
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    Ok(Json(rep))
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))
+        .map(Json)
 }
 
 #[derive(Deserialize)]
@@ -1114,15 +1055,12 @@ async fn run_query_async(
         }
     }
 
-    let db = state.db.clone();
+    let db = state.store.snapshot();
     let metrics = state.metrics.clone();
     let local_q = exec_q;
     let mut res = tokio::task::spawn_blocking(move || {
-        let guard = db
-            .read()
-            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "db lock poisoned".into()))?;
         let t0 = Instant::now();
-        let (output, stats) = guard
+        let (output, stats) = db
             .execute_query(&local_q, QueryOptions::default())
             .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
         let query_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -1209,14 +1147,11 @@ async fn run_query_async(
 async fn loki_labels_handler(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
-    let guard = state
-        .db
-        .read()
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "db lock poisoned".into()))?;
+    let db = state.store.snapshot();
     let mut labels = BTreeSet::new();
     labels.insert("stream".to_string());
     labels.insert("severity".to_string());
-    for seg in &guard.segments {
+    for seg in &db.segments {
         for col in &seg.manifest.columns {
             labels.insert(col.name.clone());
         }
@@ -1231,13 +1166,10 @@ async fn loki_label_values_handler(
     State(state): State<Arc<AppState>>,
     AxumPath(name): AxumPath<String>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
-    let guard = state
-        .db
-        .read()
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "db lock poisoned".into()))?;
+    let db = state.store.snapshot();
     let mut vals = BTreeSet::new();
     if name == "stream" {
-        for seg in &guard.segments {
+        for seg in &db.segments {
             for s in &seg.manifest.streams {
                 vals.insert(s.clone());
             }
@@ -1415,15 +1347,12 @@ async fn loki_query_range_handler(
         },
         ..QueryOptions::default()
     };
-    let db = state.db.clone();
+    let db = state.store.snapshot();
     let metrics = state.metrics.clone();
 
     let streams_json =
         tokio::task::spawn_blocking(move || -> Result<Vec<Value>, (StatusCode, String)> {
-            let guard = db
-                .read()
-                .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "db lock poisoned".into()))?;
-            let (output, stats) = guard
+            let (output, stats) = db
                 .execute_plan(&plan, opts)
                 .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
             metrics.queries_total.fetch_add(1, Ordering::Relaxed);
@@ -1510,28 +1439,29 @@ fn parse_syslog_line(raw: &str) -> IngestRow {
 
 pub fn run_serve(cfg: ServeConfig) -> Result<(), Box<dyn std::error::Error>> {
     fs::create_dir_all(&cfg.db_dir)?;
-    let initial_db = Database::open(&cfg.db_dir)?;
-    let db = Arc::new(RwLock::new(initial_db));
+    // Completes what a crash left halfway before serving.
+    drop(MaintenanceLock::acquire(&cfg.db_dir)?);
+    let store = Arc::new(Store::open(cfg.db_dir.clone())?);
     let metrics = Arc::new(Metrics::new());
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
 
-    rt.block_on(async move {
+    let served = rt.block_on(async move {
         let (tx, rx) = mpsc::channel::<FlusherMsg>(64);
+        let ingest_cfg = |max_segment_rows| IngestConfig {
+            max_segment_rows,
+            codec: cfg.codec,
+            zstd_level: cfg.zstd_level,
+            ..IngestConfig::default()
+        };
         let flusher_handle = tokio::spawn(run_flusher(
             rx,
-            cfg.db_dir.clone(),
-            db.clone(),
+            store.clone(),
             metrics.clone(),
-            cfg.max_buffer_rows,
             cfg.flush_secs,
-            cfg.codec,
-            cfg.zstd_level,
-            cfg.compact_interval_secs,
-            cfg.compact_min_segments,
-            cfg.compact_target_rows,
+            ingest_cfg(cfg.max_buffer_rows),
         ));
 
         let mut syslog_task = None;
@@ -1582,7 +1512,11 @@ pub fn run_serve(cfg: ServeConfig) -> Result<(), Box<dyn std::error::Error>> {
         };
         let auth_enabled = cfg.auth_token.as_deref().is_some_and(|t| !t.is_empty());
         let state = Arc::new(AppState {
-            db,
+            store,
+            compactor: Compactor {
+                target_rows: cfg.compact_target_rows,
+                ingest: ingest_cfg(cfg.compact_target_rows),
+            },
             tx: tx.clone(),
             metrics,
             peers,
@@ -1590,6 +1524,15 @@ pub fn run_serve(cfg: ServeConfig) -> Result<(), Box<dyn std::error::Error>> {
             peer_strict: cfg.peer_strict,
             auth_token: cfg.auth_token,
         });
+
+        let mut compaction_task = None;
+        if cfg.compact_interval_secs > 0 {
+            compaction_task = Some(tokio::spawn(run_auto_compaction(
+                state.clone(),
+                Duration::from_secs(cfg.compact_interval_secs),
+                cfg.compact_min_segments,
+            )));
+        }
 
         let app = Router::new()
             .route("/health", get(health))
@@ -1634,15 +1577,19 @@ pub fn run_serve(cfg: ServeConfig) -> Result<(), Box<dyn std::error::Error>> {
             .with_graceful_shutdown(shutdown_signal())
             .await?;
 
-        // The flusher writes its last segment once every sender is gone, syslog's included.
-        if let Some(task) = syslog_task {
+        // The flusher writes its last segment once every sender is gone, including those held by
+        // background tasks.
+        for task in [syslog_task, compaction_task].into_iter().flatten() {
             task.abort();
             let _ = task.await;
         }
         drop(tx);
         let _ = flusher_handle.await;
         Ok::<(), Box<dyn std::error::Error>>(())
-    })
+    });
+    // A compaction in progress can be cut short: its sources are still in place.
+    rt.shutdown_timeout(Duration::from_secs(5));
+    served
 }
 
 async fn shutdown_signal() {

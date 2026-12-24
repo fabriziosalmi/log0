@@ -9,7 +9,8 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::fast_json::{ParsedRow, parse_log_line_auto};
-use crate::segment::{SegmentBuilder, SegmentError, SegmentManifest};
+use crate::segment::{SegmentBuilder, SegmentError};
+use crate::store::write_segment;
 use crate::types::CompressionCodec;
 
 #[derive(Clone, Debug)]
@@ -33,7 +34,19 @@ impl Default for IngestConfig {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+impl IngestConfig {
+    pub fn new_builder(&self) -> SegmentBuilder {
+        SegmentBuilder::new(
+            self.max_segment_rows,
+            self.block_rows,
+            self.codec,
+            self.zstd_level,
+            self.max_columns,
+        )
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct IngestStats {
     pub rows_ingested: u64,
     pub raw_bytes_read: u64,
@@ -71,22 +84,6 @@ pub fn ingest_ndjson(
     }
 }
 
-fn next_segment_index(out_dir: &Path) -> usize {
-    let mut max_idx: Option<usize> = None;
-    if let Ok(entries) = fs::read_dir(out_dir) {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let s = name.to_string_lossy();
-            if let Some(rest) = s.strip_prefix("seg_")
-                && let Ok(idx) = rest.parse::<usize>()
-            {
-                max_idx = Some(max_idx.map_or(idx, |m| m.max(idx)));
-            }
-        }
-    }
-    max_idx.map_or(0, |m| m + 1)
-}
-
 /// Streams NDJSON lines from any `BufRead` (file, stdin, or zstd decoder) into immutable `l0seg` v2
 /// segments, parsing raw line batches in parallel with `rayon` using the zero-`BTreeMap` fast parser.
 pub fn ingest_ndjson_reader<R: BufRead>(
@@ -94,137 +91,96 @@ pub fn ingest_ndjson_reader<R: BufRead>(
     out_dir: &Path,
     cfg: &IngestConfig,
 ) -> Result<IngestStats, SegmentError> {
-    fs::create_dir_all(out_dir)?;
+    let mut ingestor = Ingestor::new(out_dir, cfg)?;
+    let mut buf = Vec::with_capacity(512);
+    while reader.read_until(b'\n', &mut buf)? > 0 {
+        ingestor.push_line(&buf)?;
+        buf.clear();
+    }
+    ingestor.finish()
+}
 
-    let mut seg_idx: usize = next_segment_index(out_dir);
-    let mut rows_ingested: u64 = 0;
-    let mut raw_bytes_read: u64 = 0;
-    let mut total_disk_bytes: u64 = 0;
-    let mut segment_dirs = Vec::new();
-    let mut last_manifest: Option<SegmentManifest> = None;
+/// Incremental ingestion of raw log lines, parsed in parallel batches.
+pub struct Ingestor<'a> {
+    out_dir: &'a Path,
+    cfg: &'a IngestConfig,
+    lines: Vec<String>,
+    builder: SegmentBuilder,
+    stats: IngestStats,
+}
 
+impl<'a> Ingestor<'a> {
     const PARSE_BATCH: usize = 32_768;
-    let mut raw_lines: Vec<String> = Vec::with_capacity(PARSE_BATCH);
-    let mut builder = SegmentBuilder::new(
-        cfg.max_segment_rows,
-        cfg.block_rows,
-        cfg.codec,
-        cfg.zstd_level,
-        cfg.max_columns,
-    );
 
-    let flush_batch = |raw_lines: &mut Vec<String>,
-                       builder: &mut SegmentBuilder,
-                       rows_ingested: &mut u64,
-                       seg_idx: &mut usize,
-                       total_disk_bytes: &mut u64,
-                       segment_dirs: &mut Vec<PathBuf>,
-                       last_manifest: &mut Option<SegmentManifest>|
-     -> Result<(), SegmentError> {
-        if raw_lines.is_empty() {
+    pub fn new(out_dir: &'a Path, cfg: &'a IngestConfig) -> Result<Self, SegmentError> {
+        fs::create_dir_all(out_dir)?;
+        Ok(Self {
+            out_dir,
+            cfg,
+            lines: Vec::with_capacity(Self::PARSE_BATCH),
+            builder: cfg.new_builder(),
+            stats: IngestStats::default(),
+        })
+    }
+
+    /// Adds one line, with or without its line ending.
+    pub fn push_line(&mut self, line: &[u8]) -> Result<(), SegmentError> {
+        self.stats.raw_bytes_read += line.len() as u64;
+        let line = line.trim_ascii_end();
+        if line.is_empty() {
             return Ok(());
         }
-        let parsed: Result<Vec<ParsedRow>, SegmentError> = raw_lines
+        // Real-world logs contain stray non-UTF-8 bytes: replace them instead of aborting.
+        self.lines.push(String::from_utf8_lossy(line).into_owned());
+        if self.lines.len() >= Self::PARSE_BATCH {
+            self.parse_batch()?;
+        }
+        Ok(())
+    }
+
+    fn parse_batch(&mut self) -> Result<(), SegmentError> {
+        let parsed: Result<Vec<ParsedRow>, SegmentError> = self
+            .lines
             .par_iter()
             .map(|l| parse_log_line_auto(l))
             .collect();
-        raw_lines.clear();
-
+        self.lines.clear();
         for row in parsed? {
-            builder.push_row(row.ts_ns, &row.stream, row.severity, row.fields);
-            *rows_ingested += 1;
-
-            if builder.len() >= cfg.max_segment_rows {
-                let to_flush = std::mem::replace(
-                    builder,
-                    SegmentBuilder::new(
-                        cfg.max_segment_rows,
-                        cfg.block_rows,
-                        cfg.codec,
-                        cfg.zstd_level,
-                        cfg.max_columns,
-                    ),
-                );
-                let tmp_dir = out_dir.join(format!("tmp_seg_{:06}", *seg_idx));
-                let seg_dir = out_dir.join(format!("seg_{:06}", *seg_idx));
-                let (m, bytes) = to_flush.flush(&tmp_dir)?;
-                fs::rename(&tmp_dir, &seg_dir)?;
-                *total_disk_bytes += bytes;
-                segment_dirs.push(seg_dir);
-                *last_manifest = Some(m);
-                *seg_idx += 1;
+            self.builder
+                .push_row(row.ts_ns, &row.stream, row.severity, row.fields);
+            self.stats.rows_ingested += 1;
+            if self.builder.len() >= self.cfg.max_segment_rows {
+                self.write_segment()?;
             }
         }
         Ok(())
-    };
-
-    loop {
-        let mut buf = Vec::with_capacity(512);
-        let n = reader.read_until(b'\n', &mut buf)?;
-        if n == 0 {
-            break;
-        }
-        raw_bytes_read += n as u64;
-        while matches!(buf.last(), Some(b'\n' | b'\r')) {
-            buf.pop();
-        }
-        if buf.is_empty() {
-            continue;
-        }
-        // Real-world logs contain stray non-UTF-8 bytes: replace them instead of aborting.
-        raw_lines.push(
-            String::from_utf8(buf)
-                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
-        );
-
-        if raw_lines.len() >= PARSE_BATCH {
-            flush_batch(
-                &mut raw_lines,
-                &mut builder,
-                &mut rows_ingested,
-                &mut seg_idx,
-                &mut total_disk_bytes,
-                &mut segment_dirs,
-                &mut last_manifest,
-            )?;
-        }
     }
 
-    flush_batch(
-        &mut raw_lines,
-        &mut builder,
-        &mut rows_ingested,
-        &mut seg_idx,
-        &mut total_disk_bytes,
-        &mut segment_dirs,
-        &mut last_manifest,
-    )?;
-
-    if !builder.is_empty() {
-        let tmp_dir = out_dir.join(format!("tmp_seg_{:06}", seg_idx));
-        let seg_dir = out_dir.join(format!("seg_{:06}", seg_idx));
-        let (m, bytes) = builder.flush(&tmp_dir)?;
-        fs::rename(&tmp_dir, &seg_dir)?;
-        total_disk_bytes += bytes;
-        segment_dirs.push(seg_dir);
-        last_manifest = Some(m);
+    fn write_segment(&mut self) -> Result<(), SegmentError> {
+        if self.builder.is_empty() {
+            return Ok(());
+        }
+        let (dir, manifest, bytes) = write_segment(self.out_dir, &self.builder)?;
+        self.builder = self.cfg.new_builder();
+        self.stats.disk_bytes += bytes;
+        self.stats.segments_written += 1;
+        self.stats.segment_dirs.push(dir);
+        self.stats.sample_schema = manifest
+            .columns
+            .into_iter()
+            .map(|c| (c.name, format!("{:?}", c.col_type)))
+            .collect();
+        Ok(())
     }
 
-    let sample_schema = last_manifest
-        .map(|m| {
-            m.columns
-                .into_iter()
-                .map(|c| (c.name, format!("{:?}", c.col_type)))
-                .collect()
-        })
-        .unwrap_or_default();
+    /// Makes every line pushed so far durable and visible to queries.
+    pub fn flush(&mut self) -> Result<(), SegmentError> {
+        self.parse_batch()?;
+        self.write_segment()
+    }
 
-    Ok(IngestStats {
-        rows_ingested,
-        raw_bytes_read,
-        segments_written: segment_dirs.len(),
-        disk_bytes: total_disk_bytes,
-        segment_dirs,
-        sample_schema,
-    })
+    pub fn finish(mut self) -> Result<IngestStats, SegmentError> {
+        self.flush()?;
+        Ok(self.stats)
+    }
 }

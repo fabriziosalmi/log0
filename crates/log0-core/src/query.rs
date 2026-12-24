@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::BTreeMap;
-use std::fs;
+use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use memchr::memmem;
@@ -17,8 +18,9 @@ use crate::encoding::{
     count_i64_pair_range, count_ip_cidr_with_ts, count_ip_eq, count_uuid_or_str_eq, decode_i64_col,
     decode_null_bitmap, decode_rle_u8, decode_rle_u32, decode_ts_dod, get_varint_u64,
 };
-use crate::segment::{ChunkRef, EXTRA_KV, SegmentError, SegmentReader};
+use crate::segment::{ChunkRef, EXTRA_KV, SegmentError, SegmentReader, manifest_modified};
 use crate::skip_index::{ZoneMap, hash_bytes_64};
+use crate::store::list_segment_dirs;
 use crate::template::{
     RAW_FALLBACK_TID, RegexShape, TemplateMatch, classify_template_regex,
     classify_template_substring, decode_template_ids, decode_template_params, reconstruct_template,
@@ -97,31 +99,48 @@ fn truncate_keeping_ties<T>(entries: &mut Vec<(T, u64)>, k: usize) {
     }
 }
 
+/// An immutable set of open segments. Cloning is cheap, and a clone keeps reading its own
+/// segments even after they are compacted or pruned.
+#[derive(Clone, Default)]
 pub struct Database {
-    pub segments: Vec<SegmentReader>,
+    pub segments: Vec<Arc<SegmentReader>>,
 }
 
 impl Database {
     pub fn open(root_dir: &Path) -> Result<Self, SegmentError> {
-        let mut dirs = Vec::new();
-        for entry in fs::read_dir(root_dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            let fname = entry.file_name();
-            let fname_s = fname.to_string_lossy();
-            if fname_s.contains(".tmp") || fname_s.starts_with("tmp_") {
-                continue;
-            }
-            if path.is_dir() && path.join("manifest.json").exists() {
-                dirs.push(path);
+        Self::default().refreshed(root_dir)
+    }
+
+    /// Opens the segments currently in `root_dir`, reusing those already open in `self`.
+    pub fn refreshed(&self, root_dir: &Path) -> Result<Self, SegmentError> {
+        let known: FxHashMap<&Path, &Arc<SegmentReader>> =
+            self.segments.iter().map(|s| (s.dir.as_path(), s)).collect();
+        let reusable = |dir: &Path| {
+            let seg = *known.get(dir)?;
+            // Archiving to S3 replaces the local data file.
+            let same = seg.modified.is_some()
+                && seg.modified == manifest_modified(dir)
+                && (seg.is_remote() || dir.join("data.l0b").exists());
+            same.then(|| seg.clone())
+        };
+        let mut attempts = 0;
+        loop {
+            let opened: Result<Vec<_>, SegmentError> = list_segment_dirs(root_dir)?
+                .par_iter()
+                .map(|dir| match reusable(dir) {
+                    Some(seg) => Ok(seg),
+                    None => SegmentReader::open(dir).map(Arc::new),
+                })
+                .collect();
+            match opened {
+                Ok(segments) => return Ok(Self { segments }),
+                // Another process removed a segment after it was listed: list again.
+                Err(SegmentError::Io(e)) if e.kind() == ErrorKind::NotFound && attempts < 50 => {
+                    attempts += 1;
+                }
+                Err(e) => return Err(e),
             }
         }
-        dirs.sort();
-        let segments: Result<Vec<SegmentReader>, SegmentError> =
-            dirs.par_iter().map(|d| SegmentReader::open(d)).collect();
-        Ok(Self {
-            segments: segments?,
-        })
     }
 
     /// True if `field` has one of `types` in every segment that contains it. The typed kernels

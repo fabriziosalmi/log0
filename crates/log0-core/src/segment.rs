@@ -5,7 +5,8 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::net::IpAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use memmap2::Mmap;
 use rayon::prelude::*;
@@ -20,6 +21,7 @@ use crate::encoding::{
     encode_ts_dod, encode_uuid_or_str_col,
 };
 use crate::skip_index::{SplitBlockBloom, ZoneMap};
+use crate::store::sync_dir;
 use crate::template::{
     RAW_FALLBACK_TID, TemplateEntry, TemplateTableBuilder, encode_template_ids,
     encode_template_params,
@@ -332,7 +334,9 @@ impl SegmentBuilder {
         ranges
     }
 
-    pub fn flush(self, seg_dir: &Path) -> Result<(SegmentManifest, u64), SegmentError> {
+    /// Writes the buffered rows into `seg_dir`. The buffer is left untouched, so that a failed
+    /// write can be retried.
+    pub fn flush(&self, seg_dir: &Path) -> Result<(SegmentManifest, u64), SegmentError> {
         fs::create_dir_all(seg_dir)?;
         let nrows = self.ts.len();
         if nrows == 0 {
@@ -786,7 +790,7 @@ impl SegmentBuilder {
             rows: nrows,
             min_ts_ns: seg_min_ts,
             max_ts_ns: seg_max_ts,
-            streams: self.streams,
+            streams: self.streams.clone(),
             templates,
             columns: schema,
             blocks: blocks_meta,
@@ -801,6 +805,7 @@ impl SegmentBuilder {
             mf.sync_all()?;
         }
         fs::rename(&tmp_manifest, &final_manifest)?;
+        sync_dir(seg_dir)?;
 
         let total_disk_bytes = data_off + idx_off + manifest_bytes.len() as u64;
         Ok((manifest, total_disk_bytes))
@@ -826,6 +831,9 @@ enum DataBackend {
 /// or S3 HTTP Range reads when `data.l0b` has been offloaded (`remote.json`),
 /// with resident in-memory Bloom filters loaded from local `index.l0i`.
 pub struct SegmentReader {
+    pub dir: PathBuf,
+    /// Tells apart segments that reuse the same directory name.
+    pub(crate) modified: Option<SystemTime>,
     pub manifest: SegmentManifest,
     data_backend: DataBackend,
     /// Resident Bloom filters: `blooms[block_idx][col_idx]`.
@@ -834,8 +842,14 @@ pub struct SegmentReader {
     pub stream_index: HashMap<String, u32>,
 }
 
+pub(crate) fn manifest_modified(seg_dir: &Path) -> Option<SystemTime> {
+    let meta = fs::metadata(seg_dir.join("manifest.json")).ok()?;
+    meta.modified().ok()
+}
+
 impl SegmentReader {
     pub fn open(seg_dir: &Path) -> Result<Self, SegmentError> {
+        let modified = manifest_modified(seg_dir);
         let raw = fs::read(seg_dir.join("manifest.json"))?;
         let mut manifest: SegmentManifest = serde_json::from_slice(&raw)?;
         if manifest.version != 2 {
@@ -922,6 +936,8 @@ impl SegmentReader {
             .collect();
 
         Ok(Self {
+            dir: seg_dir.to_path_buf(),
+            modified,
             manifest,
             data_backend,
             blooms,

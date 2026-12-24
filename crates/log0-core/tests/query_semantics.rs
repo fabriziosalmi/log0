@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 
 use log0_core::time::{epoch_to_ns, format_rfc3339_ns, parse_rfc3339_ns};
 use log0_core::{
-    Database, IngestConfig, OutputStage, QueryOptions, QueryOutput, QueryPlan, RowOrder,
-    compact_segments, ingest_ndjson_reader, parse_query,
+    CompactReport, Database, IngestConfig, MaintenanceLock, OutputStage, QueryOptions, QueryOutput,
+    QueryPlan, RowOrder, SegmentError, compact_segments, ingest_ndjson_reader, parse_query,
 };
 use serde_json::Value;
 
@@ -340,6 +340,16 @@ fn time_ordered_rows() {
     assert_eq!(get(RowOrder::NewestFirst, 1000).len(), 200);
 }
 
+const HOUR_NS: i64 = 3_600_000_000_000;
+
+fn compact(
+    db: &TestDb,
+    target_rows: usize,
+    cfg: &IngestConfig,
+) -> Result<CompactReport, SegmentError> {
+    compact_segments(&db.0, target_rows, HOUR_NS, cfg)
+}
+
 fn small_cfg(max_columns: usize) -> IngestConfig {
     IngestConfig {
         max_segment_rows: 10,
@@ -364,29 +374,163 @@ fn compaction_converges_and_preserves_rows() {
     };
     let before = sorted(db.rows("* | limit 100"));
 
-    let rep = compact_segments(&db.0, 20, &cfg).unwrap();
+    let rep = compact(&db, 20, &cfg).unwrap();
     assert_eq!((rep.segments_before, rep.segments_after), (5, 3));
-    assert_eq!(rep.rows_compacted, 45);
+    // The fifth segment has no neighbour it fits with.
+    assert_eq!(rep.rows_compacted, 40);
     // Overflow columns survive unchanged instead of nesting into each other.
     assert_eq!(sorted(db.rows("* | limit 100")), before);
 
     // Full segments are not rewritten again.
     let names = db.names();
-    let rep = compact_segments(&db.0, 20, &cfg).unwrap();
+    let rep = compact(&db, 20, &cfg).unwrap();
     assert_eq!((rep.segments_after, rep.rows_compacted), (3, 0));
     assert_eq!(db.names(), names);
 }
 
 #[test]
-fn failed_compaction_leaves_the_database_untouched() {
+fn failed_compaction_leaves_every_row_in_place() {
     let db = TestDb::new("compactfail");
     let cfg = small_cfg(256);
-    let data: String = (0..45).map(|i| format!("{{\"n\":{i}}}\n")).collect();
+    let data: String = (0..60)
+        .map(|i| format!("{{\"ts\":{},\"n\":{i}}}\n", 1_767_225_600 + i))
+        .collect();
     db.ingest(data.as_bytes(), &cfg);
-    corrupt(&db.0.join("seg_000004/data.l0b"));
-    let names = db.names();
-    assert!(compact_segments(&db.0, 20, &cfg).is_err());
-    assert_eq!(db.names(), names);
+    // The second pair cannot be read. The other two are merged.
+    let segments = db.names();
+    corrupt(&db.0.join(&segments[2]).join("data.l0b"));
+    assert!(compact(&db, 20, &cfg).is_err());
+    let after = db.names();
+    assert!(!after.iter().any(|n| n.starts_with("tmp_")), "{after:?}");
+    let kept: Vec<_> = after.iter().filter(|n| segments.contains(n)).collect();
+    assert_eq!(kept, [&segments[2], &segments[3]]);
+    assert_eq!(Database::open(&db.0).unwrap().segments.len(), 4);
+    let total: usize = Database::open(&db.0)
+        .unwrap()
+        .segments
+        .iter()
+        .map(|s| s.manifest.rows)
+        .sum();
+    assert_eq!(total, 60);
+}
+
+/// Stops a compaction at each step after its commit, as a crash would.
+#[test]
+fn interrupted_compaction_never_duplicates_or_loses_rows() {
+    for deleted in 0..=2 {
+        let db = TestDb::new("compactcrash");
+        let cfg = small_cfg(256);
+        let data: String = (0..20).map(|i| format!("{{\"n\":{i}}}\n")).collect();
+        db.ingest(data.as_bytes(), &cfg);
+        assert_eq!(db.names().len(), 2);
+        let backup = TestDb::new("compactcrash-backup");
+        copy_dir(&db.0, &backup.0);
+        compact(&db, 20, &cfg).unwrap();
+        // Bring back what the crash would have left: sources not yet deleted, and the marker.
+        let old = backup.names();
+        let merged = db.names().into_iter().find(|n| n.starts_with("seg_"));
+        for name in &old[deleted..] {
+            copy_dir(&backup.0.join(name), &db.0.join(name));
+        }
+        let marker = db.0.join(merged.unwrap()).join("replaces.json");
+        std::fs::write(&marker, serde_json::to_vec(&old).unwrap()).unwrap();
+        assert_eq!(db.count("*"), 20, "{deleted} deleted");
+
+        // New segments survive the recovery.
+        db.ingest(b"{\"n\":100}\n", &cfg);
+        assert_eq!(db.count("*"), 21, "{deleted} deleted");
+        drop(MaintenanceLock::acquire(&db.0).unwrap());
+        assert_eq!(db.count("*"), 21, "{deleted} deleted");
+        assert!(!marker.exists());
+        assert!(!db.0.join(&old[1]).exists());
+        assert_eq!(db.count("n=100"), 1);
+    }
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap().map(Result::unwrap) {
+        let target = to.join(entry.file_name());
+        if entry.path().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// Retention drops whole segments, so compaction must not mix old and new rows.
+#[test]
+fn compaction_respects_the_time_span() {
+    let db = TestDb::new("span");
+    let cfg = small_cfg(256);
+    for minutes in [0, 10, 200, 215, 400] {
+        let line = format!("{{\"ts\":{}}}\n", 1_767_225_600 + minutes * 60);
+        db.ingest(line.as_bytes(), &cfg);
+    }
+    let rep = compact(&db, 20, &cfg).unwrap();
+    assert_eq!((rep.segments_after, rep.rows_compacted), (3, 4));
+
+    // Segments that are already wide absorb what falls inside them.
+    let db = TestDb::new("widespan");
+    let line = |h: i64| format!("{{\"ts\":{}}}\n", 1_767_225_600 + h * 3600);
+    for data in [
+        line(0) + &line(100),
+        line(30),
+        line(1) + &line(99),
+        line(150),
+    ] {
+        db.ingest(data.as_bytes(), &cfg);
+    }
+    let rep = compact(&db, 20, &cfg).unwrap();
+    assert_eq!((rep.segments_after, rep.rows_compacted), (2, 5));
+}
+
+/// Several processes may write, compact, and read the same database at once.
+#[test]
+fn concurrent_writers_compactions_and_readers() {
+    let db = TestDb::new("concurrent");
+    std::fs::create_dir_all(&db.0).unwrap();
+    let cfg = small_cfg(256);
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let writers: Vec<_> = (0..3)
+            .map(|w| {
+                let (db, cfg) = (&db, &cfg);
+                scope.spawn(move || {
+                    for i in 0..30 {
+                        db.ingest(format!("{{\"w\":{w},\"n\":{i}}}\n").as_bytes(), cfg);
+                    }
+                })
+            })
+            .collect();
+        for _ in 0..2 {
+            scope.spawn(|| {
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    compact(&db, 20, &cfg).unwrap();
+                }
+            });
+        }
+        scope.spawn(|| {
+            let mut seen = 0;
+            let mut open = Database::default();
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                open = open.refreshed(&db.0).unwrap();
+                let rows = open.segments.iter().map(|s| s.manifest.rows).sum::<usize>();
+                assert!((seen..=90).contains(&rows), "{seen} -> {rows}");
+                seen = rows;
+            }
+        });
+        for w in writers {
+            w.join().unwrap();
+        }
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+    });
+    assert_eq!(db.count("*"), 90);
+    for w in 0..3 {
+        assert_eq!(db.count(&format!("w={w}")), 30);
+    }
+    assert!(!db.names().iter().any(|n| n.starts_with("tmp_")));
 }
 
 fn corrupt(path: &Path) {

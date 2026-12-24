@@ -12,8 +12,8 @@ use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::lifecycle::list_segment_dirs;
 use crate::segment::{SegmentError, SegmentManifest};
+use crate::store::{MaintenanceLock, list_segment_dirs, write_atomic};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -146,6 +146,8 @@ pub fn archive_segments_to_s3(
     let creds = S3Credentials::from_env()?;
     let host_port = parse_http_host_port(endpoint)?;
 
+    let _lock = MaintenanceLock::acquire(db_dir)?;
+
     // Directory names do not reflect age once segments have been compacted: order by time.
     let mut seg_dirs = Vec::new();
     for dir in list_segment_dirs(db_dir)? {
@@ -167,6 +169,10 @@ pub fn archive_segments_to_s3(
         let data_path = seg_dir.join("data.l0b");
         let remote_path = seg_dir.join("remote.json");
         if !data_path.exists() || remote_path.exists() {
+            // Uploaded by a run that stopped before removing the local copy.
+            if data_path.exists() {
+                fs::remove_file(&data_path)?;
+            }
             skipped += 1;
             continue;
         }
@@ -194,14 +200,7 @@ pub fn archive_segments_to_s3(
             key,
             data_bytes,
         };
-        let tmp_remote = seg_dir.join("remote.json.tmp");
-        {
-            let mut f = fs::File::create(&tmp_remote)?;
-            let encoded = serde_json::to_vec_pretty(&pointer)?;
-            f.write_all(&encoded)?;
-            f.sync_all()?;
-        }
-        fs::rename(&tmp_remote, &remote_path)?;
+        write_atomic(&remote_path, &serde_json::to_vec_pretty(&pointer)?)?;
 
         // 3. Remove local data.l0b (manifest.json + index.l0i remain local).
         fs::remove_file(&data_path)?;
