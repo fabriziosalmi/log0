@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::s3::delete_remote_data;
 use crate::segment::{SegmentBuilder, SegmentError, SegmentManifest};
 
 const REPLACES: &str = "replaces.json";
@@ -167,6 +168,29 @@ fn finish_replacement(db_dir: &Path, seg_dir: &Path) -> Result<(), SegmentError>
     fs::remove_file(seg_dir.join(REPLACES))?;
     sync_dir(seg_dir)?;
     Ok(())
+}
+
+/// Hides a segment atomically, and leaves it to `empty_trash`.
+pub(crate) fn trash_segment(db_dir: &Path, seg_dir: &Path) -> Result<(), SegmentError> {
+    fs::rename(seg_dir, unique_dir(db_dir, TRASH_PREFIX))?;
+    sync_dir(db_dir)?;
+    Ok(())
+}
+
+/// Deletes trashed segments, including their S3 objects. Those whose object cannot be deleted
+/// now stay for the next call: their directory is the only record of the object. Returns their
+/// number, and why the last one stayed.
+pub(crate) fn empty_trash(db_dir: &Path) -> Result<(usize, Option<SegmentError>), SegmentError> {
+    let (mut left, mut error) = (0, None);
+    for (name, path) in list_dirs(db_dir)? {
+        if name.starts_with(TRASH_PREFIX) {
+            match delete_remote_data(&path) {
+                Ok(()) => fs::remove_dir_all(&path)?,
+                Err(e) => (left, error) = (left + 1, Some(e)),
+            }
+        }
+    }
+    Ok((left, error))
 }
 
 /// Hides a segment atomically, then deletes its files.

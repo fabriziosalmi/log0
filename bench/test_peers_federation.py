@@ -179,6 +179,9 @@ def main():
         print(f"  BREAK-TEST (partial failure): PASS (partial=true, failed_peers=['127.0.0.1:19522'], count={part['output']['count']})")
 
         # BREAK-TEST 2: Strict mode with node2 down -> HTTP 502 Bad Gateway
+        # A database directory can only be served by one process at a time.
+        p0.terminate()
+        p0.wait(timeout=10)
         p_strict = subprocess.Popen(
             [
                 str(log0_bin), "serve", "--db", str(db_dirs[0]),

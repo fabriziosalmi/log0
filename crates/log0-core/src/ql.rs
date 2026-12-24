@@ -312,7 +312,8 @@ fn unquote(s: &str) -> String {
     }
 }
 
-fn parse_duration_secs(s: &str) -> Result<i64, SegmentError> {
+/// Parses a positive duration such as `90`, `30s`, `5m`, `1h`, `7d`, or `2w` into seconds.
+pub fn parse_duration_secs(s: &str) -> Result<i64, SegmentError> {
     let (num_str, mult): (&str, i64) = if let Some(v) = s.strip_suffix('s') {
         (v, 1)
     } else if let Some(v) = s.strip_suffix('m') {
@@ -321,6 +322,8 @@ fn parse_duration_secs(s: &str) -> Result<i64, SegmentError> {
         (v, 3_600)
     } else if let Some(v) = s.strip_suffix('d') {
         (v, 86_400)
+    } else if let Some(v) = s.strip_suffix('w') {
+        (v, 7 * 86_400)
     } else {
         (s, 1)
     };

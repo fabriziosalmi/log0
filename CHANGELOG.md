@@ -5,6 +5,7 @@ All notable changes to `log0` are documented in this file.
 ## [Unreleased]
 
 ### Added
+- `log0 serve --retention 30d` drops segments once all their rows are older than the given age. `log0 prune --older-than 30d` does it once.
 - Write-ahead log in `serve`: an ingestion request is acknowledged once its rows survive a crash, and they are recovered at the next start, exactly once. `--wal-sync always|os|off` trades durability for speed. Concurrent requests share an fsync.
 - `log0 ingest -` stores rows every `--flush-secs` (default 5), and on Ctrl-C or SIGTERM, so it can follow a live stream (`tail -F app.log | log0 ingest --db logs -`).
 - Metrics `log0_wal_errors_total`, `log0_rejected_rows_total`, and `log0_buffered_rows`.
@@ -14,6 +15,9 @@ All notable changes to `log0` are documented in this file.
 - A crash or an error during compaction could leave rows both in the merged segment and in its sources, or in neither. A merged segment now replaces its sources in one atomic step.
 - `log0 serve`, `log0 ingest`, and `log0 compact` can share a database directory: maintenance is serialized by a file lock, segment names are never reused, and `serve` picks up changes made by other processes within `--flush-secs`.
 - Segments are fsynced, with their directories, before they become visible. A failed flush in `serve` keeps its rows and is retried instead of dropping them.
+- `prune` left the S3 objects of archived segments behind forever. It now deletes them, and tries again later if S3 is unreachable.
+- Databases archived to the same bucket and prefix could overwrite each other's objects. Object keys now include a hash of the content.
+- S3 prefixes with spaces or special characters failed to authenticate, and connections to an unreachable S3 host could hang for minutes.
 - Temporary directories left by a crash are cleaned up.
 - Compaction no longer merges segments far apart in time (more than a day), which made `prune` keep old rows.
 - One unreadable segment no longer blocks the compaction of the others.

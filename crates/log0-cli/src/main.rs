@@ -16,7 +16,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use log0_core::{
     CompressionCodec, DEFAULT_MAX_SPAN_NS, Database, IngestConfig, IngestStats, Ingestor,
     QueryOptions, QueryOutput, WalSync, archive_segments_to_s3, compact_segments, ingest_ndjson,
-    inspect_database, prune_before, time::parse_rfc3339_ns,
+    inspect_database, prune_before, ql::parse_duration_secs, time::parse_rfc3339_ns,
 };
 
 #[derive(Parser)]
@@ -100,13 +100,20 @@ enum Commands {
         #[arg(long, default_value_t = 3)]
         zstd_level: i32,
     },
-    /// Instantly drop segments whose max_ts is strictly older than the given RFC3339 cutoff
+    /// Drop segments, S3 objects included, whose rows are all older than a cutoff
     Prune {
         #[arg(long)]
         db: PathBuf,
         /// RFC3339 UTC timestamp cutoff (e.g. 2026-01-04T00:00:00Z)
-        #[arg(long)]
-        before: String,
+        #[arg(
+            long,
+            required_unless_present = "older_than",
+            conflicts_with = "older_than"
+        )]
+        before: Option<String>,
+        /// Cutoff as an age, e.g. 30d or 12h
+        #[arg(long, value_parser = parse_duration)]
+        older_than: Option<Duration>,
     },
     /// Run single-binary HTTP/OTLP/Syslog/Loki-push live ingestion and query daemon
     Serve {
@@ -149,6 +156,9 @@ enum Commands {
         /// in the OS cache (os: lost on power failure), or only in memory (off: lost on any crash)
         #[arg(long, value_enum, default_value_t = WalSyncArg::Always)]
         wal_sync: WalSyncArg,
+        /// Drop segments, S3 objects included, once all their rows are older than this, e.g. 30d
+        #[arg(long, value_parser = parse_duration)]
+        retention: Option<Duration>,
     },
     /// Offload immutable segment data.l0b files to S3 cold storage (keeping manifest.json + index.l0i local)
     Archive {
@@ -187,6 +197,12 @@ enum Commands {
         #[arg(long)]
         db: PathBuf,
     },
+}
+
+fn parse_duration(s: &str) -> Result<Duration, String> {
+    parse_duration_secs(s)
+        .map(|secs| Duration::from_secs(secs as u64))
+        .map_err(|e| e.to_string())
 }
 
 /// Quotes a CSV field when needed (RFC 4180).
@@ -471,9 +487,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 (rep.disk_bytes_after as f64) / (1024.0 * 1024.0),
             );
         }
-        Commands::Prune { db, before } => {
-            let cutoff_ns = parse_rfc3339_ns(&before)
-                .ok_or_else(|| format!("invalid RFC3339 timestamp: {before}"))?;
+        Commands::Prune {
+            db,
+            before,
+            older_than,
+        } => {
+            let cutoff_ns = match (&before, older_than) {
+                (Some(ts), _) => parse_rfc3339_ns(ts)
+                    .ok_or_else(|| format!("invalid RFC3339 timestamp: {ts}"))?,
+                (None, age) => server::now_ns() - age.unwrap_or(Duration::ZERO).as_nanos() as i64,
+            };
             let rep = prune_before(&db, cutoff_ns)?;
             println!(
                 "pruned {} segments ({} rows, {:.2} MiB freed) | {} segments remaining",
@@ -482,6 +505,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 (rep.bytes_freed as f64) / (1024.0 * 1024.0),
                 rep.segments_remaining
             );
+            if let Some(e) = rep.s3_error {
+                return Err(format!(
+                    "{} S3 objects of removed segments could not be deleted; run prune again to retry: {e}",
+                    rep.s3_deletes_pending
+                )
+                .into());
+            }
         }
         Commands::Serve {
             db,
@@ -499,6 +529,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             peer_strict,
             auth_token,
             wal_sync,
+            retention,
         } => {
             server::run_serve(server::ServeConfig {
                 db_dir: db,
@@ -523,6 +554,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     WalSyncArg::Os => WalSync::Os,
                     WalSyncArg::Off => WalSync::Off,
                 },
+                retention,
             })?;
         }
         Commands::Archive {
