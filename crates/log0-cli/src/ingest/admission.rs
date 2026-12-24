@@ -119,14 +119,18 @@ impl Budget {
     }
 
     pub fn spend(&self, bytes: usize) -> Result<(), String> {
-        let spend = |left: usize| left.checked_sub(bytes);
-        match self
-            .left
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, spend)
-        {
-            Ok(_) => Ok(()),
-            Err(_) => Err(self.exceed("the request takes too much memory: send fewer rows".into())),
+        // `fetch_update` is deprecated for a method that the minimum supported Rust lacks.
+        let mut left = self.left.load(Ordering::Relaxed);
+        while let Some(rest) = left.checked_sub(bytes) {
+            let swapped =
+                self.left
+                    .compare_exchange_weak(left, rest, Ordering::Relaxed, Ordering::Relaxed);
+            match swapped {
+                Ok(_) => return Ok(()),
+                Err(current) => left = current,
+            }
         }
+        Err(self.exceed("the request takes too much memory: send fewer rows".into()))
     }
 
     /// Accounts for a JSON document that is about to be read as a whole.
