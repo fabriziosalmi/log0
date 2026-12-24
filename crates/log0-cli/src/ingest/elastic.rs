@@ -8,7 +8,6 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use axum::Json;
-use axum::body::Bytes;
 use axum::extract::{Path as AxumPath, State};
 use axum::http::HeaderMap;
 use axum::response::IntoResponse;
@@ -17,6 +16,7 @@ use log0_core::{CellValue, LINE_FIELDS};
 use rayon::prelude::*;
 use serde_json::{Value, json};
 
+use super::admission::{Body, Budget};
 use super::submit_with;
 use crate::server::{AppState, HttpError};
 
@@ -47,7 +47,7 @@ pub async fn license_handler() -> impl IntoResponse {
 pub async fn bulk_handler(
     state: State<Arc<AppState>>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Result<impl IntoResponse, HttpError> {
     bulk(&state, String::new(), &headers, body).await
 }
@@ -56,7 +56,7 @@ pub async fn index_bulk_handler(
     state: State<Arc<AppState>>,
     AxumPath(index): AxumPath<String>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Result<impl IntoResponse, HttpError> {
     bulk(&state, index, &headers, body).await
 }
@@ -65,17 +65,18 @@ async fn bulk(
     state: &AppState,
     index: String,
     headers: &HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Result<impl IntoResponse + use<>, HttpError> {
     let start = Instant::now();
-    let (count, items) = submit_with(state, headers, body, move |decoded| {
+    let (count, items) = submit_with(state, headers, body, move |decoded, budget| {
         let text = String::from_utf8_lossy(decoded);
-        let ops = parse_bulk(&text, &index);
+        let ops = parse_bulk(&text, &index, budget)?;
         let docs: Vec<_> = ops.iter().filter_map(|op| Some((op, op.doc?))).collect();
         let rows: Result<Vec<_>, String> = docs
             .into_par_iter()
             .map(|(op, line)| {
-                let mut row = parse_log_line_auto(line).map_err(|e| e.to_string())?;
+                let mut row =
+                    parse_log_line_auto(budget.check_line(line)?).map_err(|e| e.to_string())?;
                 if row.stream.is_empty() {
                     row.stream.clone_from(&op.index);
                 }
@@ -87,7 +88,7 @@ async fn bulk(
                     });
                     row.severity = line.map_or(0, |line| infer_severity(line));
                 }
-                Ok(row)
+                budget.accept(row)
             })
             .collect();
         Ok((
@@ -144,7 +145,13 @@ impl BulkOp<'_> {
 }
 
 /// Splits a bulk body into operations. Lines without an action are accepted as documents.
-fn parse_bulk<'a>(text: &'a str, default_index: &str) -> Vec<BulkOp<'a>> {
+fn parse_bulk<'a>(
+    text: &'a str,
+    default_index: &str,
+    budget: &Budget,
+) -> Result<Vec<BulkOp<'a>>, String> {
+    // Of an operation, and of its entry in the response.
+    const OP_BYTES: usize = 512;
     let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
     let mut ops = Vec::new();
     while let Some(line) = lines.next() {
@@ -170,9 +177,10 @@ fn parse_bulk<'a>(text: &'a str, default_index: &str) -> Vec<BulkOp<'a>> {
                 doc: Some(line),
             },
         };
+        budget.spend(OP_BYTES + op.index.len())?;
         ops.push(op);
     }
-    ops
+    Ok(ops)
 }
 
 /// Parses an action line such as `{"index": {"_index": "logs"}}`.
@@ -209,7 +217,7 @@ mod tests {
 {"index":{},"msg":"a document too"}
 plain text
 {"create":{"_index":"y"}}"#;
-        let ops = parse_bulk(body, "dflt");
+        let ops = parse_bulk(body, "dflt", &Budget::new()).unwrap();
         let docs: Vec<_> = ops
             .iter()
             .map(|o| (o.action, o.index.as_str(), o.doc))

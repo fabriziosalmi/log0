@@ -4,6 +4,7 @@
 //! HTTP ingestion endpoints. Each protocol turns a request body into rows, and `submit` stores
 //! them.
 
+mod admission;
 mod elastic;
 mod loki;
 mod otlp;
@@ -23,6 +24,10 @@ use log0_core::types::severity_to_u8;
 use log0_core::{CellValue, ParsedRow};
 use rayon::prelude::*;
 use serde_json::Value;
+use serde_json::value::RawValue;
+
+pub use admission::{Admission, MAX_BODY_BYTES};
+use admission::{Body, Budget};
 
 use crate::engine::Batch;
 use crate::server::{AppState, HttpError, now_ns};
@@ -63,7 +68,7 @@ fn content_type_has(headers: &HeaderMap, what: &str) -> bool {
 
 /// Transparently decompresses `Content-Encoding` HTTP request bodies
 /// with a strict decompressed size cap (`MAX_DECOMPRESSED_HTTP_BYTES`).
-pub fn decode_http_body(headers: &HeaderMap, body: Bytes) -> Result<Vec<u8>, HttpError> {
+pub fn decode_http_body(headers: &HeaderMap, body: Bytes) -> Result<Bytes, HttpError> {
     let bad = |e: String| (StatusCode::BAD_REQUEST, e);
     let read = |name: &str, reader: &mut dyn Read| {
         let mut out = Vec::with_capacity(body.len().saturating_mul(2).min(4 * 1024 * 1024));
@@ -72,13 +77,13 @@ pub fn decode_http_body(headers: &HeaderMap, body: Bytes) -> Result<Vec<u8>, Htt
             .read_to_end(&mut out)
             .map_err(|e| bad(format!("invalid {name} body: {e}")))?;
         check_decompressed_len(out.len())?;
-        Ok(out)
+        Ok(out.into())
     };
     let encoding = headers
         .get(header::CONTENT_ENCODING)
         .map(|v| v.to_str().unwrap_or("?").trim().to_ascii_lowercase());
     match encoding.as_deref() {
-        None | Some("" | "identity") => Ok(body.to_vec()),
+        None | Some("" | "identity") => Ok(body),
         Some("gzip") => read("gzip", &mut MultiGzDecoder::new(body.as_ref())),
         Some("deflate") => read("deflate", &mut ZlibDecoder::new(body.as_ref())),
         Some("zstd") => {
@@ -86,7 +91,7 @@ pub fn decode_http_body(headers: &HeaderMap, body: Bytes) -> Result<Vec<u8>, Htt
                 .map_err(|e| bad(format!("invalid zstd body: {e}")))?;
             read("zstd", &mut decoder)
         }
-        Some("snappy") => decode_snappy(&body),
+        Some("snappy") => decode_snappy(&body).map(Bytes::from),
         Some(other) => Err((
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
             format!("unsupported Content-Encoding: {other}"),
@@ -115,10 +120,10 @@ fn check_decompressed_len(len: usize) -> Result<(), HttpError> {
 pub async fn submit(
     state: &AppState,
     headers: &HeaderMap,
-    body: Bytes,
-    parse: impl FnOnce(&[u8]) -> Result<Vec<ParsedRow>, String> + Send + 'static,
+    body: Body,
+    parse: impl FnOnce(&[u8], &Budget) -> Result<Vec<ParsedRow>, String> + Send + 'static,
 ) -> Result<usize, HttpError> {
-    let parse = |body: &[u8]| Ok((parse(body)?, ()));
+    let parse = |body: &[u8], budget: &Budget| Ok((parse(body, budget)?, ()));
     submit_with(state, headers, body, parse)
         .await
         .map(|(rows, ())| rows)
@@ -128,18 +133,28 @@ pub async fn submit(
 pub async fn submit_with<T: Send + 'static>(
     state: &AppState,
     headers: &HeaderMap,
-    body: Bytes,
-    parse: impl FnOnce(&[u8]) -> Result<(Vec<ParsedRow>, T), String> + Send + 'static,
+    body: Body,
+    parse: impl FnOnce(&[u8], &Budget) -> Result<(Vec<ParsedRow>, T), String> + Send + 'static,
 ) -> Result<(usize, T), HttpError> {
-    let _permit = state.ingest.reserve(body.len()).await;
+    let working = state.admission.work().await;
     let headers = headers.clone();
-    let (bytes, batch, extra) = tokio::task::spawn_blocking(move || {
-        let decoded = decode_http_body(&headers, body)?;
-        let (rows, extra) = parse(&decoded).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-        Ok::<_, HttpError>((decoded.len(), Batch::new(rows), extra))
+    // The permits go along, as the work goes on even if the client gives up.
+    let (bytes, mut batch, extra, working) = tokio::task::spawn_blocking(move || {
+        let decoded = decode_http_body(&headers, body.bytes.clone())?;
+        let budget = Budget::new();
+        let (rows, extra) = parse(&decoded, &budget).map_err(|e| {
+            let status = match budget.is_exceeded() {
+                true => StatusCode::PAYLOAD_TOO_LARGE,
+                false => StatusCode::BAD_REQUEST,
+            };
+            (status, e)
+        })?;
+        Ok::<_, HttpError>((decoded.len(), Batch::new(rows), extra, working))
     })
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+    batch.permit = Some(state.admission.rows(batch.mem_bytes()).await);
+    drop(working);
     let rows = batch.len();
     // Shippers retry on 503.
     state
@@ -154,18 +169,17 @@ pub async fn submit_with<T: Send + 'static>(
 async fn insert_ndjson_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Result<(StatusCode, String), HttpError> {
-    let count = submit(&state, &headers, body, move |decoded| {
-        let text = String::from_utf8_lossy(decoded);
-        let lines: Vec<&str> = text
-            .lines()
+    let count = submit(&state, &headers, body, move |decoded, budget| {
+        String::from_utf8_lossy(decoded)
+            .par_lines()
             .map(str::trim)
             .filter(|l| !l.is_empty())
-            .collect();
-        lines
-            .par_iter()
-            .map(|line| parse_log_line_auto(line).map_err(|e| e.to_string()))
+            .map(|line| {
+                let row = parse_log_line_auto(budget.check_line(line)?);
+                budget.accept(row.map_err(|e| e.to_string())?)
+            })
             .collect()
     })
     .await?;
@@ -178,22 +192,22 @@ async fn openobserve_json_handler(
     State(state): State<Arc<AppState>>,
     AxumPath((org, stream)): AxumPath<(String, String)>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Result<(StatusCode, Json<Value>), HttpError> {
     let default_stream = format!("{org}/{stream}");
-    let count = submit(&state, &headers, body, move |decoded| {
-        let parsed: Value = serde_json::from_slice(decoded)
-            .map_err(|e| format!("invalid OpenObserve _json payload: {e}"))?;
-        let items = match parsed {
-            Value::Array(arr) => arr,
-            Value::Object(_) => vec![parsed],
-            _ => return Err("OpenObserve _json expects a JSON array or object".into()),
-        };
-        let mut out = Vec::with_capacity(items.len());
-        for item in items {
-            out.push(openobserve_value_to_row(item, &default_stream, &org)?);
+    let count = submit(&state, &headers, body, move |decoded, budget| {
+        let text = String::from_utf8_lossy(decoded);
+        let text = text.trim();
+        if text.starts_with('{') {
+            return Ok(vec![openobserve_row(text, &default_stream, &org, budget)?]);
         }
-        Ok(out)
+        budget.spend_json(decoded)?;
+        let items: Vec<&RawValue> = serde_json::from_str(text)
+            .map_err(|e| format!("OpenObserve _json expects a JSON array or object: {e}"))?;
+        items
+            .into_par_iter()
+            .map(|item| openobserve_row(item.get(), &default_stream, &org, budget))
+            .collect()
     })
     .await?;
 
@@ -215,18 +229,16 @@ async fn openobserve_multi_handler(
     State(state): State<Arc<AppState>>,
     AxumPath((org, stream)): AxumPath<(String, String)>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Result<(StatusCode, Json<Value>), HttpError> {
     let default_stream = format!("{org}/{stream}");
-    let count = submit(&state, &headers, body, move |decoded| {
-        let text = String::from_utf8_lossy(decoded);
-        let mut out = Vec::new();
-        for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
-            let val: Value = serde_json::from_str(line)
-                .map_err(|e| format!("invalid NDJSON line in _multi: {e}"))?;
-            out.push(openobserve_value_to_row(val, &default_stream, &org)?);
-        }
-        Ok(out)
+    let count = submit(&state, &headers, body, move |decoded, budget| {
+        String::from_utf8_lossy(decoded)
+            .par_lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(|line| openobserve_row(line, &default_stream, &org, budget))
+            .collect()
     })
     .await?;
 
@@ -241,6 +253,17 @@ async fn openobserve_multi_handler(
             }]
         })),
     ))
+}
+
+fn openobserve_row(
+    json: &str,
+    stream: &str,
+    org: &str,
+    budget: &Budget,
+) -> Result<ParsedRow, String> {
+    let value = serde_json::from_str(budget.check_line(json)?)
+        .map_err(|e| format!("invalid OpenObserve entry: {e}"))?;
+    budget.accept(openobserve_value_to_row(value, stream, org)?)
 }
 
 fn openobserve_value_to_row(
@@ -323,9 +346,9 @@ mod tests {
         let mut zlib = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
         zlib.write_all(b"hello").unwrap();
         let snappy = snap::raw::Encoder::new().compress_vec(b"hello").unwrap();
-        assert_eq!(decode("deflate", zlib.finish().unwrap()).unwrap(), b"hello");
-        assert_eq!(decode("snappy", snappy).unwrap(), b"hello");
-        assert_eq!(decode("identity", b"hello".into()).unwrap(), b"hello");
+        assert_eq!(decode("deflate", zlib.finish().unwrap()).unwrap(), "hello");
+        assert_eq!(decode("snappy", snappy).unwrap(), "hello");
+        assert_eq!(decode("identity", b"hello".into()).unwrap(), "hello");
         // Storing a body that cannot be decoded would fill the database with garbage.
         assert_eq!(decode("br", b"x".into()).unwrap_err().0, 415);
         // Claims 4 GiB.
