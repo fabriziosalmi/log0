@@ -21,7 +21,7 @@ ExecStart=/usr/local/bin/log0 serve \
 Restart=on-failure
 RestartSec=3s
 LimitNOFILE=65536
-MemoryMax=2G
+MemoryMax=4G
 
 # Hardening
 NoNewPrivileges=yes

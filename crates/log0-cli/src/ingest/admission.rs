@@ -3,8 +3,12 @@
 
 //! Keeps the memory used by requests in progress within limits, whatever clients send.
 //!
-//! A request goes through three queues, always in this order, so they cannot deadlock: for the
-//! memory of its body, for a CPU to decode it, and for the memory of its rows.
+//! A request goes through these queues, always in this order, so they cannot deadlock: for the
+//! memory of its body, for its turn if it is large, for a CPU to decode it, and for the memory of
+//! its rows.
+//!
+//! How large a request is once decoded is known only by decoding it, so each is first tried as a
+//! small one. Otherwise the memory needed would grow with the number of CPUs.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -31,6 +35,8 @@ const BODY_TIMEOUT: Duration = Duration::from_secs(60);
 pub struct Admission {
     /// In KiB.
     bodies: Arc<Semaphore>,
+    /// One request at a time.
+    large: Arc<Semaphore>,
     /// In requests.
     working: Arc<Semaphore>,
     /// In KiB.
@@ -51,9 +57,14 @@ impl Admission {
         let cpus = std::thread::available_parallelism().map_or(2, |n| n.get().max(2));
         Self {
             bodies: Arc::new(Semaphore::new(BODIES_BYTES / 1024)),
+            large: Arc::new(Semaphore::new(1)),
             working: Arc::new(Semaphore::new(cpus)),
             rows: Arc::new(Semaphore::new(ROWS_BYTES / 1024)),
         }
+    }
+
+    pub async fn large(&self) -> OwnedSemaphorePermit {
+        acquire(&self.large, 1).await
     }
 
     pub async fn work(&self) -> OwnedSemaphorePermit {
@@ -70,6 +81,17 @@ impl Admission {
 pub struct Body {
     pub bytes: Bytes,
     _permit: OwnedSemaphorePermit,
+}
+
+#[cfg(test)]
+impl Body {
+    pub fn of(bytes: Vec<u8>) -> Self {
+        let permit = Arc::new(Semaphore::new(1)).try_acquire_owned();
+        Self {
+            bytes: bytes.into(),
+            _permit: permit.unwrap(),
+        }
+    }
 }
 
 impl FromRequest<Arc<AppState>> for Body {
@@ -94,6 +116,23 @@ impl FromRequest<Arc<AppState>> for Body {
     }
 }
 
+/// What one request may use while it is decoded.
+#[derive(Clone, Copy)]
+pub struct Size {
+    /// Largest decompressed body.
+    pub body: usize,
+    pub rows: usize,
+}
+
+pub const SMALL: Size = Size {
+    body: 16 * 1024 * 1024,
+    rows: 32 * 1024 * 1024,
+};
+pub const LARGE: Size = Size {
+    body: 128 * 1024 * 1024,
+    rows: ROWS_BYTES,
+};
+
 /// Memory that one request may still use once decoded. Small bodies can describe very large
 /// rows, for example with labels shared by many lines.
 pub struct Budget {
@@ -102,6 +141,7 @@ pub struct Budget {
 }
 
 impl Budget {
+    #[cfg(test)]
     pub fn new() -> Self {
         Self::of(ROWS_BYTES)
     }

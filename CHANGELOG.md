@@ -44,6 +44,7 @@ All notable changes to `log0` are documented in this file.
 - `serve` answers 503, which shippers retry, when it cannot store rows (for example on a full disk). It used to answer 200 and drop them.
 - `serve` refuses to start on a database directory that another `serve` is using.
 - Memory is bounded: a request that would take over 512 MiB once parsed gets a 413, requests wait when those in progress reach the total, bodies must arrive within 60 seconds, rows are limited to 16 MiB, and segments are also closed by size. A small compressed request could exhaust the memory of the machine.
+- Large requests are processed one at a time, so that the memory needed does not grow with the number of CPUs. The systemd unit and the Helm chart allow 4 GB instead of 2.
 - Fields extracted from a line pushed through the Loki API are limited to 1024.
 - Queries are limited to 64 KiB, and rows returned over HTTP to 1,000,000. LogQL is limited to 64 operators, 16 ranges, and 32 grouping labels. A long chain of operators could crash the server.
 - Unknown escapes in LogQL strings are an error, as in Loki.

@@ -25,9 +25,10 @@ use log0_core::{CellValue, LINE_FIELDS, ParsedRow, free_name};
 use rayon::prelude::*;
 use serde_json::Value;
 use serde_json::value::RawValue;
+use tokio::task::JoinError;
 
 pub use admission::{Admission, MAX_BODY_BYTES};
-use admission::{Body, Budget};
+use admission::{Body, Budget, LARGE, SMALL, Size};
 
 use crate::engine::Batch;
 use crate::server::{AppState, HttpError};
@@ -57,8 +58,6 @@ pub fn routes() -> Router<Arc<AppState>> {
 }
 
 /// Limit on the decompressed size of a request body, against decompression bombs.
-const MAX_DECOMPRESSED_HTTP_BYTES: u64 = 128 * 1024 * 1024;
-
 fn content_type_has(headers: &HeaderMap, what: &str) -> bool {
     headers
         .get(header::CONTENT_TYPE)
@@ -67,23 +66,23 @@ fn content_type_has(headers: &HeaderMap, what: &str) -> bool {
 }
 
 /// Transparently decompresses `Content-Encoding` HTTP request bodies
-/// with a strict decompressed size cap (`MAX_DECOMPRESSED_HTTP_BYTES`).
-pub fn decode_http_body(headers: &HeaderMap, body: Bytes) -> Result<Bytes, HttpError> {
+/// of at most `max` bytes once decompressed.
+pub fn decode_http_body(headers: &HeaderMap, body: Bytes, max: usize) -> Result<Bytes, HttpError> {
     let bad = |e: String| (StatusCode::BAD_REQUEST, e);
     let read = |name: &str, reader: &mut dyn Read| {
         let mut out = Vec::with_capacity(body.len().saturating_mul(2).min(4 * 1024 * 1024));
         reader
-            .take(MAX_DECOMPRESSED_HTTP_BYTES + 1)
+            .take(max as u64 + 1)
             .read_to_end(&mut out)
             .map_err(|e| bad(format!("invalid {name} body: {e}")))?;
-        check_decompressed_len(out.len())?;
+        check_body_len(out.len(), max)?;
         Ok(out.into())
     };
     let encoding = headers
         .get(header::CONTENT_ENCODING)
         .map(|v| v.to_str().unwrap_or("?").trim().to_ascii_lowercase());
     match encoding.as_deref() {
-        None | Some("" | "identity") => Ok(body),
+        None | Some("" | "identity") => check_body_len(body.len(), max).map(|()| body),
         Some("gzip") => read("gzip", &mut MultiGzDecoder::new(body.as_ref())),
         Some("deflate") => read("deflate", &mut ZlibDecoder::new(body.as_ref())),
         Some("zstd") => {
@@ -91,7 +90,7 @@ pub fn decode_http_body(headers: &HeaderMap, body: Bytes) -> Result<Bytes, HttpE
                 .map_err(|e| bad(format!("invalid zstd body: {e}")))?;
             read("zstd", &mut decoder)
         }
-        Some("snappy") => decode_snappy(&body).map(Bytes::from),
+        Some("snappy") => decode_snappy(&body, max).map(Bytes::from),
         Some(other) => Err((
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
             format!("unsupported Content-Encoding: {other}"),
@@ -100,17 +99,17 @@ pub fn decode_http_body(headers: &HeaderMap, body: Bytes) -> Result<Bytes, HttpE
 }
 
 /// Decompresses the raw Snappy block format used by Loki and Prometheus clients.
-fn decode_snappy(body: &[u8]) -> Result<Vec<u8>, HttpError> {
+fn decode_snappy(body: &[u8], max: usize) -> Result<Vec<u8>, HttpError> {
     let bad = |e: snap::Error| (StatusCode::BAD_REQUEST, format!("invalid snappy body: {e}"));
-    check_decompressed_len(snap::raw::decompress_len(body).map_err(bad)?)?;
+    check_body_len(snap::raw::decompress_len(body).map_err(bad)?, max)?;
     snap::raw::Decoder::new().decompress_vec(body).map_err(bad)
 }
 
-fn check_decompressed_len(len: usize) -> Result<(), HttpError> {
-    if len as u64 > MAX_DECOMPRESSED_HTTP_BYTES {
+fn check_body_len(len: usize, max: usize) -> Result<(), HttpError> {
+    if len > max {
         return Err((
             StatusCode::PAYLOAD_TOO_LARGE,
-            format!("decompressed body exceeds {MAX_DECOMPRESSED_HTTP_BYTES} bytes"),
+            format!("decompressed body exceeds {max} bytes"),
         ));
     }
     Ok(())
@@ -121,12 +120,31 @@ pub async fn submit(
     state: &AppState,
     headers: &HeaderMap,
     body: Body,
-    parse: impl FnOnce(&[u8], &Budget) -> Result<Vec<ParsedRow>, String> + Send + 'static,
+    parse: impl Fn(&[u8], &Budget) -> Result<Vec<ParsedRow>, String> + Send + Sync + 'static,
 ) -> Result<usize, HttpError> {
-    let parse = |body: &[u8], budget: &Budget| Ok((parse(body, budget)?, ()));
+    let parse = move |body: &[u8], budget: &Budget| Ok((parse(body, budget)?, ()));
     submit_with(state, headers, body, parse)
         .await
         .map(|(rows, ())| rows)
+}
+
+/// Fails with 413 if the request needs more than `size`.
+fn decode<T>(
+    headers: &HeaderMap,
+    body: &Body,
+    size: Size,
+    parse: &impl Fn(&[u8], &Budget) -> Result<(Vec<ParsedRow>, T), String>,
+) -> Result<(usize, Batch, T), HttpError> {
+    let decoded = decode_http_body(headers, body.bytes.clone(), size.body)?;
+    let budget = Budget::of(size.rows);
+    let (rows, extra) = parse(&decoded, &budget).map_err(|e| {
+        let status = match budget.is_exceeded() {
+            true => StatusCode::PAYLOAD_TOO_LARGE,
+            false => StatusCode::BAD_REQUEST,
+        };
+        (status, e)
+    })?;
+    Ok((decoded.len(), Batch::new(rows), extra))
 }
 
 /// Like `submit`, for a parser that also returns something the response needs.
@@ -134,27 +152,34 @@ pub async fn submit_with<T: Send + 'static>(
     state: &AppState,
     headers: &HeaderMap,
     body: Body,
-    parse: impl FnOnce(&[u8], &Budget) -> Result<(Vec<ParsedRow>, T), String> + Send + 'static,
+    parse: impl Fn(&[u8], &Budget) -> Result<(Vec<ParsedRow>, T), String> + Send + Sync + 'static,
 ) -> Result<(usize, T), HttpError> {
-    let working = state.admission.work().await;
+    let failed = |e: JoinError| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     let headers = headers.clone();
+    let working = state.admission.work().await;
     // The permits go along, as the work goes on even if the client gives up.
-    let (bytes, mut batch, extra, working) = tokio::task::spawn_blocking(move || {
-        let decoded = decode_http_body(&headers, body.bytes.clone())?;
-        let budget = Budget::new();
-        let (rows, extra) = parse(&decoded, &budget).map_err(|e| {
-            let status = match budget.is_exceeded() {
-                true => StatusCode::PAYLOAD_TOO_LARGE,
-                false => StatusCode::BAD_REQUEST,
-            };
-            (status, e)
-        })?;
-        Ok::<_, HttpError>((decoded.len(), Batch::new(rows), extra, working))
-    })
-    .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+    let first = tokio::task::spawn_blocking(move || {
+        let result = decode(&headers, &body, SMALL, &parse);
+        (result, working, headers, body, parse)
+    });
+    let (mut result, mut working, headers, body, parse) = first.await.map_err(failed)?;
+    let mut large = None;
+    if matches!(result, Err((StatusCode::PAYLOAD_TOO_LARGE, _))) {
+        drop(working);
+        let turn = state.admission.large().await;
+        working = state.admission.work().await;
+        let second = tokio::task::spawn_blocking(move || {
+            (decode(&headers, &body, LARGE, &parse), working, turn)
+        });
+        let turn;
+        (result, working, turn) = second.await.map_err(failed)?;
+        large = Some(turn);
+    } else {
+        drop(body);
+    }
+    let (bytes, mut batch, extra) = result?;
     batch.permit = Some(state.admission.rows(batch.mem_bytes()).await);
-    drop(working);
+    drop((working, large));
     let rows = batch.len();
     // Shippers retry on 503.
     state
@@ -313,6 +338,24 @@ mod tests {
     use std::io::Write;
 
     #[test]
+    fn large_requests_are_refused_only_as_small_ones() {
+        let parse = |body: &[u8], budget: &Budget| {
+            budget.spend(body.len() * 4)?;
+            Ok((Vec::new(), ()))
+        };
+        let status = |len: usize, size| {
+            let body = Body::of(vec![b'x'; len]);
+            decode(&HeaderMap::new(), &body, size, &parse).map_or_else(|e| e.0, |_| StatusCode::OK)
+        };
+        // Within both limits, over the one for rows, and over the one for the body.
+        for (mib, small) in [(4, true), (10, false), (17, false)] {
+            let refused = status(mib << 20, SMALL) == StatusCode::PAYLOAD_TOO_LARGE;
+            assert_eq!(refused, !small, "{mib} MiB");
+            assert_eq!(status(mib << 20, LARGE), StatusCode::OK);
+        }
+    }
+
+    #[test]
     fn decode_http_body_rejects_gzip_decompression_bomb() {
         // Compress 130 MiB of zeros into a tiny ~130 KiB gzip bomb (< 32 MiB wire limit).
         let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
@@ -325,7 +368,7 @@ mod tests {
 
         let mut headers = HeaderMap::new();
         headers.insert(header::CONTENT_ENCODING, "gzip".parse().unwrap());
-        let err = decode_http_body(&headers, Bytes::from(gz)).unwrap_err();
+        let err = decode_http_body(&headers, Bytes::from(gz), LARGE.body).unwrap_err();
         assert_eq!(err.0, StatusCode::PAYLOAD_TOO_LARGE);
     }
 
@@ -334,7 +377,7 @@ mod tests {
         let decode = |encoding: &str, body: Vec<u8>| {
             let mut headers = HeaderMap::new();
             headers.insert(header::CONTENT_ENCODING, encoding.parse().unwrap());
-            decode_http_body(&headers, Bytes::from(body))
+            decode_http_body(&headers, Bytes::from(body), LARGE.body)
         };
         let mut zlib = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
         zlib.write_all(b"hello").unwrap();

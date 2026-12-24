@@ -1,3 +1,4 @@
+# Not published yet: build the Dockerfile, push it to your registry, and set it here.
 image:
   repository: ghcr.io/fabriziosalmi/log0
   tag: "1.0.0"
@@ -19,7 +20,7 @@ resources:
     memory: 256Mi
   limits:
     cpu: 2000m
-    memory: 2Gi
+    memory: 4Gi
 
 extraArgs:
   - --flush-secs=5
