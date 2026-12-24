@@ -18,13 +18,17 @@ pub mod time;
 pub mod types;
 pub mod wal;
 
+pub use exec::{Estimate, LINE_FIELD, LINE_FIELDS, row_line};
 pub use fast_json::ParsedRow;
 pub use ingest::{IngestConfig, IngestStats, Ingestor, ingest_ndjson, ingest_ndjson_reader};
 pub use lifecycle::{
     CompactReport, DEFAULT_MAX_SPAN_NS, InspectReport, PruneReport, SegmentInfo, compact_segments,
     count_compactable, inspect_database, prune_before,
 };
-pub use ql::{OutputStage, Predicate, QueryOutput, QueryPlan, parse_query, split_pipeline};
+pub use ql::{
+    CmpOp, GroupLabel, OutputStage, Predicate, QueryOutput, QueryPlan, Series, SeriesSpec,
+    parse_query, split_pipeline,
+};
 pub use query::{Database, QueryOptions, QueryStats, RowOrder};
 pub use s3::{ArchiveReport, RemoteSegmentPointer, archive_segments_to_s3};
 pub use segment::{DecodedBlock, SegmentBuilder, SegmentError, SegmentManifest, SegmentReader};

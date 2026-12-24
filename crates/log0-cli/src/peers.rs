@@ -89,22 +89,32 @@ fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Executes a local-only HTTP/1.1 `POST /query` against a single peer with timeout.
+/// A request that a peer answers with a `PeerQueryResponse` about its own data only.
+#[derive(Clone, Debug)]
+pub struct PeerCall {
+    pub path: &'static str,
+    pub content_type: &'static str,
+    pub body: String,
+}
+
+/// Sends a `POST` over HTTP/1.1 to a single peer, with a timeout.
 pub async fn query_peer_http(
     peer_addr: &str,
-    query: &str,
+    call: &PeerCall,
     timeout: Duration,
     auth_token: Option<&str>,
 ) -> Result<PeerQueryResponse, String> {
     const MAX_PEER_RESP_BYTES: u64 = 64 * 1024 * 1024;
     let addr = normalize_peer_addr(peer_addr)?;
-    let body_bytes = query.as_bytes();
+    let body_bytes = call.body.as_bytes();
     let auth_hdr = match auth_token {
         Some(tok) if !tok.is_empty() => format!("Authorization: Bearer {tok}\r\n"),
         _ => String::new(),
     };
     let req = format!(
-        "POST /query HTTP/1.1\r\nHost: {addr}\r\nContent-Type: text/plain\r\n{auth_hdr}X-Log0-Local-Only: 1\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+        "POST {} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: {}\r\n{auth_hdr}X-Log0-Local-Only: 1\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+        call.path,
+        call.content_type,
         body_bytes.len()
     );
 
@@ -258,6 +268,8 @@ pub fn merge_query_outputs(
             }
             Ok(QueryOutput::Rows { rows })
         }
+        // Not reachable from the query language that `/query` accepts.
+        QueryOutput::Series { .. } => Err("series cannot be merged".into()),
     }
 }
 

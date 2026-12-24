@@ -6,13 +6,13 @@
 use std::cell::OnceCell;
 
 use crate::encoding::{
-    decode_bool_col, decode_dict_ip_codes, decode_dict_str_codes, decode_f64_col, decode_i64_col,
-    decode_ip_col, decode_raw_str_col, decode_uuid_or_str_col,
+    NULL_CODE, decode_bool_col, decode_dict_ip_codes, decode_dict_str_codes, decode_f64_col,
+    decode_i64_col, decode_ip_col, decode_raw_str_col, decode_uuid_or_str_col,
 };
 use crate::query::AtomicStats;
 use crate::segment::EXTRA_KV;
 use crate::segment::{ChunkRef, SegmentError, SegmentReader};
-use crate::template::{TemplateEntry, TemplateParams, decode_template_ids};
+use crate::template::{RAW_FALLBACK_TID, TemplateEntry, TemplateParams, decode_template_ids};
 use crate::types::{CellValue, ColumnType};
 
 /// Reads and decompresses chunks of one segment, accounting for the I/O of queries.
@@ -159,6 +159,29 @@ impl<'a> Column<'a> {
         Ok(Column::Plain(
             rows.map(field).collect::<Result<_, SegmentError>>()?,
         ))
+    }
+
+    pub fn is_null(&self, row: usize) -> Result<bool, SegmentError> {
+        Ok(match self {
+            Column::Null => true,
+            Column::Plain(vals) => vals[row] == CellValue::Null,
+            Column::Dict { codes, .. } => codes[row] == NULL_CODE,
+            // Only rows outside any template can be null.
+            Column::Templated(t) => t.tids[row] == RAW_FALLBACK_TID && t.params()?.is_null(row),
+        })
+    }
+
+    /// Splits `rows` into those that have a value and those that do not.
+    pub fn split_present(&self, rows: Vec<u32>) -> Result<(Vec<u32>, Vec<u32>), SegmentError> {
+        let (mut present, mut missing) = (Vec::new(), Vec::new());
+        for r in rows {
+            if self.is_null(r as usize)? {
+                missing.push(r);
+            } else {
+                present.push(r);
+            }
+        }
+        Ok((present, missing))
     }
 
     pub fn cell(&self, row: usize) -> Result<CellValue, SegmentError> {

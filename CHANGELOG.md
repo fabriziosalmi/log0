@@ -5,6 +5,11 @@ All notable changes to `log0` are documented in this file.
 ## [Unreleased]
 
 ### Added
+- Metric queries in the Loki API: `count_over_time` and `rate` with `offset`, `sum`, `min`, `max`, `avg`, `count`, `topk`, and `bottomk` with `by` or `without`, arithmetic, and comparisons. Grafana graphs, the log volume in Explore, and the connection test of the data source work.
+- LogQL: `!=`, `!~`, `|= "a" or "b"`, numeric and `ip()` label filters, `and`, `or`, and parentheses. Unsupported stages are still rejected with an error that names them.
+- Loki API: `/query`, `/series`, `/index/stats`, `POST` requests, values of every label (only `stream` and `severity` had them), within the time range and query asked for, and fields as structured metadata.
+- Loki API queries include the data of `--peers`. Peers that fail are reported in `warnings`, or with a 502 with `--peer-strict`.
+- A "Logs by severity" graph in the example Grafana dashboard.
 - Protobuf in the Loki push API (with Snappy) and in OTLP/HTTP, which are the defaults of Promtail, Alloy, Vector, and every OpenTelemetry SDK. Only JSON was accepted.
 - Elasticsearch clients: `GET /`, `/{index}/_bulk`, and one entry per document in `_bulk` responses. Filebeat and Logstash need them to ship at all. Documents without a `stream` get the name of their index.
 - `Basic` and `ApiKey` credentials, whose password is compared with `--auth-token`, for clients that cannot send a bearer token.
@@ -29,6 +34,7 @@ All notable changes to `log0` are documented in this file.
 - One unreadable segment no longer blocks the compaction of the others.
 
 ### Changed
+- Labels in the Loki API follow the rules of LogQL: a missing label is the empty string, names have underscores in place of other characters (`http.method` is `http_method`), and line filters apply to the line shown, whichever field it comes from. A `limit` above 5000 is an error instead of being lowered silently.
 - Rows from the Loki API, OTLP, and `_bulk` that do not state a severity get one inferred from the line, as plain text always did.
 - A request with an unknown `Content-Encoding` is rejected instead of being stored as garbage.
 - Invalid UTF-8 in NDJSON and `_bulk` requests is replaced instead of failing the whole request.

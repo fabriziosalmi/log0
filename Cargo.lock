@@ -643,6 +643,7 @@ dependencies = [
  "flate2",
  "log0-core",
  "rayon",
+ "regex",
  "serde",
  "serde_json",
  "snap",

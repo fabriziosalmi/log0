@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Fabrizio Salmi <https://github.com/fabriziosalmi>
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::PathBuf;
@@ -10,35 +9,31 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::prelude::{BASE64_STANDARD, Engine as _};
-use log0_core::ql::CmpOp;
-use log0_core::time::{epoch_f64_to_ns, epoch_to_ns, parse_rfc3339_ns};
 use log0_core::types::severity_to_u8;
 use log0_core::wal::{self, Recovery};
 use log0_core::{
-    CellValue, CompactReport, CompressionCodec, DEFAULT_MAX_SPAN_NS, IngestConfig, MaintenanceLock,
-    OutputStage, ParsedRow, Predicate, QueryOptions, QueryOutput, QueryPlan, RowOrder, WalSync,
-    parse_query,
+    CellValue, CompactReport, CompressionCodec, DEFAULT_MAX_SPAN_NS, Database, IngestConfig,
+    MaintenanceLock, ParsedRow, QueryOptions, QueryOutput, QueryStats, SegmentError, WalSync,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use tokio::net::{TcpListener, UdpSocket};
 
 use crate::engine::{
     Batch, Buffer, Compactor, IngestQueue, Metrics, Store, lock_for_serving, run_auto_compaction,
     run_retention,
 };
-use crate::gostring::take_go_string;
-use crate::ingest;
+pub use crate::peers::PeerCall;
 use crate::peers::{
     PeerFailure, merge_query_outputs, normalize_peer_addr, prepare_fanout_query, query_peer_http,
 };
+use crate::{ingest, loki_api};
 
 pub struct ServeConfig {
     pub db_dir: PathBuf,
@@ -221,8 +216,8 @@ fn is_false(v: &bool) -> bool {
 }
 
 #[derive(Serialize)]
-struct QueryHttpResponse {
-    output: log0_core::QueryOutput,
+pub struct QueryHttpResponse {
+    pub output: log0_core::QueryOutput,
     blocks_total: u64,
     blocks_scanned: u64,
     chunks_decompressed: u64,
@@ -235,10 +230,10 @@ struct QueryHttpResponse {
     #[serde(skip_serializing_if = "is_false")]
     partial: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    failed_peers: Vec<PeerFailure>,
+    pub failed_peers: Vec<PeerFailure>,
 }
 
-fn is_local_only(headers: &HeaderMap) -> bool {
+pub fn is_local_only(headers: &HeaderMap) -> bool {
     headers
         .get("x-log0-local-only")
         .and_then(|v| v.to_str().ok())
@@ -277,355 +272,116 @@ async fn run_query_async(
     q: String,
     local_only: bool,
 ) -> Result<Json<QueryHttpResponse>, HttpError> {
-    let t_total = Instant::now();
-    let do_fanout = !local_only && !state.peers.is_empty();
-    let (exec_q, topk_limit, rows_limit) = if do_fanout {
+    let fans_out = !local_only && !state.peers.is_empty();
+    let (exec_q, topk_limit, rows_limit) = if fans_out {
         prepare_fanout_query(&q)
     } else {
-        (q.clone(), None, None)
+        (q, None, None)
     };
+    let call = fans_out.then(|| PeerCall {
+        path: "/query",
+        content_type: "text/plain",
+        body: exec_q.clone(),
+    });
+    run_federated(
+        state,
+        call,
+        move |db| db.execute_query(&exec_q, QueryOptions::default()),
+        move |local, remotes| merge_query_outputs(local, remotes, topk_limit, rows_limit),
+    )
+    .await
+    .map(Json)
+}
 
-    // Launch peer fan-out tasks concurrently with local execution.
-    let mut peer_handles = Vec::new();
-    if do_fanout {
-        for peer in &state.peers {
-            let peer_addr = peer.clone();
-            let peer_q = exec_q.clone();
-            let timeout = state.peer_timeout;
-            let peer_auth = state.auth_token.clone();
-            peer_handles.push((
-                peer_addr.clone(),
+/// Runs `local` on the data of this node while the peers answer `call`, if there is one, and
+/// combines the results with `merge`.
+pub async fn run_federated(
+    state: Arc<AppState>,
+    call: Option<PeerCall>,
+    local: impl FnOnce(&Database) -> Result<(QueryOutput, QueryStats), SegmentError> + Send + 'static,
+    merge: impl FnOnce(QueryOutput, Vec<QueryOutput>) -> Result<QueryOutput, String> + Send + 'static,
+) -> Result<QueryHttpResponse, HttpError> {
+    let started = Instant::now();
+    let mut peer_tasks = Vec::new();
+    if let Some(call) = call {
+        for peer in state.peers.iter().cloned() {
+            let (call, timeout, auth) =
+                (call.clone(), state.peer_timeout, state.auth_token.clone());
+            let task = {
+                let peer = peer.clone();
                 tokio::spawn(async move {
-                    query_peer_http(&peer_addr, &peer_q, timeout, peer_auth.as_deref()).await
-                }),
-            ));
+                    query_peer_http(&peer, &call, timeout, auth.as_deref()).await
+                })
+            };
+            peer_tasks.push((peer, task));
         }
     }
 
     let db = state.store.snapshot();
-    let metrics = state.metrics.clone();
-    let local_q = exec_q;
-    let mut res = tokio::task::spawn_blocking(move || {
-        let t0 = Instant::now();
-        let (output, stats) = db
-            .execute_query(&local_q, QueryOptions::default())
-            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-        let query_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        metrics.queries_total.fetch_add(1, Ordering::Relaxed);
-        metrics
-            .blocks_scanned
-            .fetch_add(stats.blocks_scanned, Ordering::Relaxed);
-        metrics.blocks_pruned.fetch_add(
-            stats.blocks_total.saturating_sub(stats.blocks_scanned),
-            Ordering::Relaxed,
-        );
-        Ok(QueryHttpResponse {
-            output,
-            blocks_total: stats.blocks_total,
-            blocks_scanned: stats.blocks_scanned,
-            chunks_decompressed: stats.chunks_decompressed,
-            bytes_read: stats.bytes_read,
-            query_ms,
-            peers_queried: 0,
-            peers_succeeded: 0,
-            partial: false,
-            failed_peers: Vec::new(),
-        })
-    })
-    .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+    let (output, stats) = tokio::task::spawn_blocking(move || local(&db))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let metrics = &state.metrics;
+    metrics.queries_total.fetch_add(1, Ordering::Relaxed);
+    metrics
+        .blocks_scanned
+        .fetch_add(stats.blocks_scanned, Ordering::Relaxed);
+    metrics.blocks_pruned.fetch_add(
+        stats.blocks_total.saturating_sub(stats.blocks_scanned),
+        Ordering::Relaxed,
+    );
+    let mut res = QueryHttpResponse {
+        output,
+        blocks_total: stats.blocks_total,
+        blocks_scanned: stats.blocks_scanned,
+        chunks_decompressed: stats.chunks_decompressed,
+        bytes_read: stats.bytes_read,
+        query_ms: 0.0,
+        peers_queried: peer_tasks.len(),
+        peers_succeeded: 0,
+        partial: false,
+        failed_peers: Vec::new(),
+    };
 
-    if do_fanout {
-        let peers_queried = peer_handles.len();
-        let mut remote_outputs = Vec::with_capacity(peers_queried);
-        let mut failed_peers = Vec::new();
-        for (peer_addr, handle) in peer_handles {
-            match handle.await {
-                Ok(Ok(pr)) => {
-                    res.blocks_total = res.blocks_total.saturating_add(pr.blocks_total);
-                    res.blocks_scanned = res.blocks_scanned.saturating_add(pr.blocks_scanned);
-                    res.chunks_decompressed = res
-                        .chunks_decompressed
-                        .saturating_add(pr.chunks_decompressed);
-                    res.bytes_read = res.bytes_read.saturating_add(pr.bytes_read);
-                    remote_outputs.push(pr.output);
+    if !peer_tasks.is_empty() {
+        let mut remotes = Vec::with_capacity(peer_tasks.len());
+        for (peer, task) in peer_tasks {
+            let result = match task.await {
+                Ok(result) => result,
+                Err(e) => Err(format!("peer task panicked: {e}")),
+            };
+            match result {
+                Ok(pr) => {
+                    res.blocks_total += pr.blocks_total;
+                    res.blocks_scanned += pr.blocks_scanned;
+                    res.chunks_decompressed += pr.chunks_decompressed;
+                    res.bytes_read += pr.bytes_read;
+                    remotes.push(pr.output);
                 }
-                Ok(Err(err)) => {
-                    state.metrics.peer_errors.fetch_add(1, Ordering::Relaxed);
-                    failed_peers.push(PeerFailure {
-                        peer: peer_addr,
-                        error: err,
-                    });
-                }
-                Err(join_err) => {
-                    failed_peers.push(PeerFailure {
-                        peer: peer_addr,
-                        error: format!("peer task panicked: {join_err}"),
-                    });
+                Err(error) => {
+                    metrics.peer_errors.fetch_add(1, Ordering::Relaxed);
+                    res.failed_peers.push(PeerFailure { peer, error });
                 }
             }
         }
-
-        if state.peer_strict && !failed_peers.is_empty() {
-            let detail = serde_json::to_string(&failed_peers).unwrap_or_default();
+        if state.peer_strict && !res.failed_peers.is_empty() {
+            let detail = serde_json::to_string(&res.failed_peers).unwrap_or_default();
             return Err((
                 StatusCode::BAD_GATEWAY,
                 format!("federated query failed in strict mode: {detail}"),
             ));
         }
-
-        let peers_succeeded = remote_outputs.len();
-        res.output = merge_query_outputs(res.output, remote_outputs, topk_limit, rows_limit)
+        res.peers_succeeded = remotes.len();
+        res.partial = !res.failed_peers.is_empty();
+        let local = res.output;
+        res.output = tokio::task::spawn_blocking(move || merge(local, remotes))
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
             .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
-        res.peers_queried = peers_queried;
-        res.peers_succeeded = peers_succeeded;
-        res.partial = !failed_peers.is_empty();
-        res.failed_peers = failed_peers;
-        res.query_ms = t_total.elapsed().as_secs_f64() * 1000.0;
     }
-
-    Ok(Json(res))
-}
-
-// ---------------------------------------------------------------------------
-// Grafana-compatible Loki Query API (`/loki/api/v1/labels`, `/label/{name}/values`, `/query_range`)
-// ---------------------------------------------------------------------------
-
-async fn loki_labels_handler(State(state): State<Arc<AppState>>) -> Result<Json<Value>, HttpError> {
-    let db = state.store.snapshot();
-    let mut labels = BTreeSet::new();
-    labels.insert("stream".to_string());
-    labels.insert("severity".to_string());
-    for seg in &db.segments {
-        for col in &seg.manifest.columns {
-            labels.insert(col.name.clone());
-        }
-    }
-    let data: Vec<String> = labels.into_iter().collect();
-    Ok(Json(
-        serde_json::json!({ "status": "success", "data": data }),
-    ))
-}
-
-async fn loki_label_values_handler(
-    State(state): State<Arc<AppState>>,
-    AxumPath(name): AxumPath<String>,
-) -> Result<Json<Value>, HttpError> {
-    let db = state.store.snapshot();
-    let mut vals = BTreeSet::new();
-    if name == "stream" {
-        for seg in &db.segments {
-            for s in &seg.manifest.streams {
-                vals.insert(s.clone());
-            }
-        }
-    } else if name == "severity" {
-        for s in ["trace", "debug", "info", "warn", "error", "fatal"] {
-            vals.insert(s.to_string());
-        }
-    }
-    let data: Vec<String> = vals.into_iter().collect();
-    Ok(Json(
-        serde_json::json!({ "status": "success", "data": data }),
-    ))
-}
-
-#[derive(Deserialize)]
-struct LokiRangeParams {
-    query: String,
-    start: Option<String>,
-    end: Option<String>,
-    limit: Option<usize>,
-    direction: Option<String>,
-}
-
-/// Takes a `label = "value"` or `label =~ "regex"` matcher off the front of `s`.
-/// Returns `None` as the predicate when it matches every row.
-fn take_logql_matcher(s: &str) -> Result<(Option<Predicate>, &str), String> {
-    let s = s.trim_start();
-    let end = s
-        .find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '.' | '-')))
-        .filter(|&i| i > 0)
-        .ok_or_else(|| format!("expected a LogQL label matcher at: {s}"))?;
-    let field = s[..end].to_string();
-    let rest = s[end..].trim_start();
-    if let Some(rest) = rest.strip_prefix("=~") {
-        let (re, rest) = take_go_string(rest)?;
-        let always_set = matches!(field.as_str(), "stream" | "severity");
-        let pred = (re != ".*" && !(re == ".+" && always_set)).then(|| Predicate::Regex {
-            field,
-            pattern: format!("^(?:{re})$"),
-        });
-        Ok((pred, rest))
-    } else if let Some(rest) = rest.strip_prefix('=') {
-        let (value, rest) = take_go_string(rest)?;
-        Ok((Some(Predicate::Eq { field, value }), rest))
-    } else {
-        Err(format!("unsupported LogQL operator at: {rest}"))
-    }
-}
-
-/// Translates a LogQL log query (`{stream="x", severity=~"error|warn"} |= "timeout"`) into
-/// `log0` predicates. A query not starting with `{` is read as a native `log0` filter.
-/// Anything that cannot be honored is an error: ignoring it would return wrong rows.
-fn logql_to_filters(logql: &str) -> Result<Vec<Predicate>, String> {
-    let Some(mut rest) = logql.trim().strip_prefix('{') else {
-        let head = logql.split('"').next().unwrap_or_default();
-        if head.contains(['{', '(']) {
-            return Err("LogQL metric queries are not supported".into());
-        }
-        return parse_query(logql.trim())
-            .map(|plan| plan.filters)
-            .map_err(|e| e.to_string());
-    };
-    let mut filters = Vec::new();
-    loop {
-        rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == ',');
-        if let Some(after) = rest.strip_prefix('}') {
-            rest = after;
-            break;
-        }
-        let (pred, after) = take_logql_matcher(rest)?;
-        filters.extend(pred);
-        rest = after;
-    }
-    loop {
-        rest = rest.trim_start();
-        if rest.is_empty() {
-            return Ok(filters);
-        }
-        let field = "msg".to_string();
-        if let Some(after) = rest.strip_prefix("|=") {
-            let (substring, after) = take_go_string(after)?;
-            if !substring.is_empty() {
-                filters.push(Predicate::Contains { field, substring });
-            }
-            rest = after;
-        } else if let Some(after) = rest.strip_prefix("|~") {
-            let (pattern, after) = take_go_string(after)?;
-            if !pattern.is_empty() {
-                filters.push(Predicate::Regex { field, pattern });
-            }
-            rest = after;
-        } else if let Some(after) = rest.strip_prefix('|') {
-            let stage = after.trim_start();
-            // Fields are already parsed at ingestion, so bare parser stages are no-ops.
-            let parser = ["json", "logfmt", "unpack"].into_iter().find_map(|p| {
-                let tail = stage.strip_prefix(p)?.trim_start();
-                (tail.is_empty() || tail.starts_with('|')).then_some(tail)
-            });
-            rest = match parser {
-                Some(tail) => tail,
-                None => {
-                    let (pred, tail) = take_logql_matcher(stage)?;
-                    filters.extend(pred);
-                    tail
-                }
-            };
-        } else {
-            return Err(format!("unsupported LogQL at: {rest}"));
-        }
-    }
-}
-
-/// Parses a Loki API time bound: Unix epoch (integer or fractional) or RFC3339.
-fn parse_loki_time(s: &str) -> Result<i64, String> {
-    s.parse::<i64>()
-        .ok()
-        .map(epoch_to_ns)
-        .or_else(|| s.parse::<f64>().ok().and_then(epoch_f64_to_ns))
-        .or_else(|| parse_rfc3339_ns(s))
-        .ok_or_else(|| format!("invalid time: {s}"))
-}
-
-fn loki_range_plan(params: &LokiRangeParams) -> Result<QueryPlan, String> {
-    let mut filters = logql_to_filters(&params.query)?;
-    for (bound, op) in [(&params.start, CmpOp::Gte), (&params.end, CmpOp::Lt)] {
-        if let Some(s) = bound {
-            let ts_ns = parse_loki_time(s)?;
-            filters.push(Predicate::TsCmp { op, ts_ns });
-        }
-    }
-    let limit = params.limit.unwrap_or(100).min(5_000);
-    Ok(QueryPlan {
-        filters,
-        stage: OutputStage::Rows { limit },
-    })
-}
-
-async fn loki_query_range_handler(
-    State(state): State<Arc<AppState>>,
-    Query(params): Query<LokiRangeParams>,
-) -> Result<Json<Value>, HttpError> {
-    let plan = loki_range_plan(&params).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-    let opts = QueryOptions {
-        row_order: match params.direction.as_deref() {
-            Some(d) if d.eq_ignore_ascii_case("forward") => RowOrder::OldestFirst,
-            _ => RowOrder::NewestFirst,
-        },
-        ..QueryOptions::default()
-    };
-    let db = state.store.snapshot();
-    let metrics = state.metrics.clone();
-
-    let streams_json = tokio::task::spawn_blocking(move || -> Result<Vec<Value>, HttpError> {
-        let (output, stats) = db
-            .execute_plan(&plan, opts)
-            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-        metrics.queries_total.fetch_add(1, Ordering::Relaxed);
-        metrics
-            .blocks_scanned
-            .fetch_add(stats.blocks_scanned, Ordering::Relaxed);
-        metrics.blocks_pruned.fetch_add(
-            stats.blocks_total.saturating_sub(stats.blocks_scanned),
-            Ordering::Relaxed,
-        );
-
-        let mut grouped: BTreeMap<String, Vec<[String; 2]>> = BTreeMap::new();
-        if let QueryOutput::Rows { rows } = output {
-            for row in rows {
-                let stream = row
-                    .get("stream")
-                    .and_then(Value::as_str)
-                    .unwrap_or("default")
-                    .to_string();
-                let ts_ns = row
-                    .get("ts")
-                    .and_then(Value::as_str)
-                    .and_then(parse_rfc3339_ns)
-                    .unwrap_or(0);
-                let line = row
-                    .get("msg")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-                    .unwrap_or_else(|| row.to_string());
-                grouped
-                    .entry(stream)
-                    .or_default()
-                    .push([ts_ns.to_string(), line]);
-            }
-        }
-        let result: Vec<Value> = grouped
-            .into_iter()
-            .map(|(stream, values)| {
-                serde_json::json!({
-                    "stream": { "stream": stream },
-                    "values": values
-                })
-            })
-            .collect();
-        Ok(result)
-    })
-    .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
-
-    Ok(Json(serde_json::json!({
-        "status": "success",
-        "data": {
-            "resultType": "streams",
-            "result": streams_json
-        }
-    })))
+    res.query_ms = started.elapsed().as_secs_f64() * 1000.0;
+    Ok(res)
 }
 
 fn parse_syslog_line(raw: &str) -> ParsedRow {
@@ -787,12 +543,7 @@ pub fn run_serve(cfg: ServeConfig) -> Result<(), Box<dyn std::error::Error>> {
             .route("/health", get(health))
             .route("/metrics", get(metrics_handler))
             .merge(ingest::routes())
-            .route("/loki/api/v1/labels", get(loki_labels_handler))
-            .route(
-                "/loki/api/v1/label/{name}/values",
-                get(loki_label_values_handler),
-            )
-            .route("/loki/api/v1/query_range", get(loki_query_range_handler))
+            .merge(loki_api::routes())
             .route("/internal/flush", post(flush_handler))
             .route("/internal/compact", post(compact_handler))
             .route("/query", get(query_get_handler).post(query_post_handler))
@@ -857,53 +608,6 @@ pub async fn shutdown_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn eq(field: &str, value: &str) -> Predicate {
-        Predicate::Eq {
-            field: field.into(),
-            value: value.into(),
-        }
-    }
-
-    #[test]
-    fn logql_is_translated_or_rejected_but_never_ignored() {
-        assert_eq!(logql_to_filters(r#"{stream=~".+"}"#).unwrap(), []);
-        assert_eq!(
-            logql_to_filters(r#"{app="a,b}c", stream = "x"} |= `up "s"` |= "" | json"#).unwrap(),
-            [
-                eq("app", "a,b}c"),
-                eq("stream", "x"),
-                Predicate::Contains {
-                    field: "msg".into(),
-                    substring: r#"up "s""#.into(),
-                },
-            ]
-        );
-        assert_eq!(
-            logql_to_filters(r#"{severity=~"error|warn"} |~ "\\d+ms" | level="x""#).unwrap(),
-            [
-                Predicate::Regex {
-                    field: "severity".into(),
-                    pattern: "^(?:error|warn)$".into(),
-                },
-                Predicate::Regex {
-                    field: "msg".into(),
-                    pattern: r"\d+ms".into(),
-                },
-                eq("level", "x"),
-            ]
-        );
-        for unsupported in [
-            r#"{app!="x"}"#,
-            r#"{app="x"} != "noise""#,
-            r#"{app="x"} |= "a" or "b""#,
-            r#"{app="x"} | line_format "y""#,
-            r#"{app="x""#,
-            r#"rate({app="x"}[1m])"#,
-        ] {
-            assert!(logql_to_filters(unsupported).is_err(), "{unsupported}");
-        }
-    }
 
     #[test]
     fn constant_time_comparison() {

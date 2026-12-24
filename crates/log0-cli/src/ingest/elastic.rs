@@ -12,16 +12,13 @@ use axum::body::Bytes;
 use axum::extract::{Path as AxumPath, State};
 use axum::http::HeaderMap;
 use axum::response::IntoResponse;
-use log0_core::CellValue;
 use log0_core::fast_json::{infer_severity, parse_log_line_auto};
+use log0_core::{CellValue, LINE_FIELDS};
 use rayon::prelude::*;
 use serde_json::{Value, json};
 
 use super::submit_with;
 use crate::server::{AppState, HttpError};
-
-/// Fields that hold the log line in the documents of common shippers.
-const LINE_FIELDS: [&str; 5] = ["message", "msg", "log", "body", "Body"];
 
 /// Clients refuse to talk to servers that do not send this header.
 const PRODUCT: [(&str, &str); 1] = [("x-elastic-product", "Elasticsearch")];

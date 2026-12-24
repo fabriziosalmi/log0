@@ -18,6 +18,7 @@ use crate::encoding::{
     count_i64_pair_range, count_ip_cidr_with_ts, count_ip_eq, count_uuid_or_str_eq, decode_i64_col,
     decode_null_bitmap, decode_rle_u8, decode_rle_u32, decode_ts_dod, get_varint_u64,
 };
+use crate::exec::LINE_FIELD;
 use crate::segment::{ChunkRef, EXTRA_KV, SegmentError, SegmentReader, manifest_modified};
 use crate::skip_index::{ZoneMap, hash_bytes_64};
 use crate::store::list_segment_dirs;
@@ -150,7 +151,7 @@ impl Database {
             .iter()
             .all(|seg| match seg.col_index.get(field) {
                 Some(&i) => types.contains(&seg.manifest.columns[i].col_type),
-                None => !seg.col_index.contains_key(EXTRA_KV),
+                None => field != LINE_FIELD && !seg.col_index.contains_key(EXTRA_KV),
             })
     }
 

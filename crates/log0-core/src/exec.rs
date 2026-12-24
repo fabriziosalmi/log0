@@ -6,6 +6,7 @@
 
 use std::cell::{OnceCell, RefCell};
 use std::collections::BTreeMap;
+use std::collections::hash_map::Entry;
 use std::net::{IpAddr, Ipv4Addr};
 use std::rc::Rc;
 use std::sync::OnceLock;
@@ -19,7 +20,10 @@ use serde_json::Value;
 
 use crate::column::{ChunkReader, Column, unpack_overflow};
 use crate::encoding::{NULL_CODE, decode_rle_u8, decode_rle_u32, decode_ts_dod};
-use crate::ql::{CmpOp, OutputStage, Predicate, QueryOutput, QueryPlan, parse_ipv4_cidr};
+use crate::ql::{
+    CmpOp, GroupLabel, OutputStage, Predicate, QueryOutput, QueryPlan, Series, SeriesSpec,
+    parse_ipv4_cidr,
+};
 use crate::query::{AtomicStats, Database, QueryOptions, QueryStats, RowOrder};
 use crate::segment::{BlockMeta, EXTRA_KV, SegmentError, SegmentReader};
 use crate::skip_index::{ZoneMap, hash_bytes_64};
@@ -114,6 +118,20 @@ impl Test<'_> {
     }
 }
 
+/// Virtual field: the log line, as in `row_line`.
+pub const LINE_FIELD: &str = "__line__";
+/// Fields that hold the line in the formats of common shippers, in order of preference.
+pub const LINE_FIELDS: [&str; 5] = ["msg", "_msg", "message", "log", "Body"];
+
+/// The original text of a row: the first of `LINE_FIELDS` it has, else the whole row as JSON.
+pub fn row_line(row: &Value) -> String {
+    let field = LINE_FIELDS.iter().find_map(|f| row.get(f));
+    match field {
+        Some(v) => CellValue::from_json(v.clone()).to_lossless_string(),
+        None => row.to_string(),
+    }
+}
+
 enum Node<'p> {
     Ts(&'p CmpOp, i64),
     /// `None` is a name that is not a severity, which never matches.
@@ -124,6 +142,7 @@ enum Node<'p> {
         /// Position in `SegmentPlan::templates`.
         id: usize,
     },
+    Exists(&'p str),
     Not(Box<Node<'p>>),
     And(Vec<Node<'p>>),
     Or(Vec<Node<'p>>),
@@ -140,6 +159,7 @@ impl<'p> Node<'p> {
                 return Ok(Node::Not(Box::new(Self::compile(inner, next_id)?)));
             }
             Predicate::And(all) => return Self::all(all, next_id),
+            Predicate::Exists { field } => return Ok(Node::Exists(field)),
             Predicate::Or(any) => {
                 let any = any.iter().map(|p| Self::compile(p, next_id));
                 return Ok(Node::Or(any.collect::<Result<_, _>>()?));
@@ -182,6 +202,7 @@ impl<'p> Node<'p> {
             Node::Ts(..) => 0,
             Node::Severity(_) => 1,
             Node::Field { name, .. } if *name == "stream" => 1,
+            Node::Exists(_) => 3,
             Node::Field { test, .. } => test.cost(),
             Node::Not(inner) => inner.cost(),
             Node::And(nodes) | Node::Or(nodes) => {
@@ -198,11 +219,11 @@ impl<'p> Node<'p> {
                 !opts.enable_zone_maps || range_may_match(op, &blk.min_ts_ns, &blk.max_ts_ns, ts)
             }
             Node::Severity(code) => code.is_some(),
-            Node::Not(_) => true,
+            Node::Not(_) | Node::Exists(_) => true,
             Node::And(all) => all.iter().all(|n| n.may_match(seg, b_idx, opts)),
             Node::Or(any) => any.iter().any(|n| n.may_match(seg, b_idx, opts)),
             Node::Field { name, test, .. } => match *name {
-                "ts" | "severity" => true,
+                "ts" | "severity" | LINE_FIELD => true,
                 "stream" => {
                     !opts.enable_zone_maps
                         || blk.stream_ids_present.iter().any(|&sid| {
@@ -446,7 +467,13 @@ impl<'a> Block<'a> {
                 let hits = self.filter(inner, sel.clone())?;
                 sel = difference(sel, &hits);
             }
+            Node::Exists("ts" | "stream" | "severity" | LINE_FIELD) => {}
+            Node::Exists(name) => {
+                let col = self.column(name)?;
+                sel = col.split_present(sel)?.0;
+            }
             Node::Field { name, test, id } => match *name {
+                LINE_FIELD => return self.filter_line(test, *id, sel),
                 "ts" => {
                     let ts = self.ts()?;
                     sel.retain(|&r| test.text(format_rfc3339_ns(ts[r as usize]).as_bytes()));
@@ -467,6 +494,93 @@ impl<'a> Block<'a> {
             },
         }
         Ok(sel)
+    }
+
+    fn filter_line(
+        &self,
+        test: &Test<'_>,
+        id: usize,
+        mut sel: Selection,
+    ) -> Result<Selection, SegmentError> {
+        let mut matched = Vec::new();
+        for name in LINE_FIELDS {
+            if sel.is_empty() {
+                return Ok(matched);
+            }
+            let col = self.column(name)?;
+            let (here, rest) = col.split_present(sel)?;
+            matched = union(matched, self.filter_column(&col, test, id, here)?);
+            sel = rest;
+        }
+        if !sel.is_empty() {
+            let mut rows = self.rows_json(&sel)?.into_iter();
+            sel.retain(|_| {
+                rows.next()
+                    .is_some_and(|row| test.text(row.to_string().as_bytes()))
+            });
+        }
+        Ok(union(matched, sel))
+    }
+
+    /// Text of a field in each row of `sel`, as positions in a list of distinct values. Rows
+    /// without the field get the empty string.
+    fn codes(
+        &self,
+        label: &GroupLabel,
+        sel: &[u32],
+    ) -> Result<(Vec<String>, Vec<u32>), SegmentError> {
+        let mut values = vec![String::new()];
+        let mut ids: FxHashMap<String, u32> = FxHashMap::from_iter([(String::new(), 0)]);
+        let mut intern = |text: String| {
+            *ids.entry(text).or_insert_with_key(|text| {
+                values.push(text.clone());
+                values.len() as u32 - 1
+            })
+        };
+        let mut out: Vec<Option<u32>> = vec![None; sel.len()];
+        for name in &label.fields {
+            if out.iter().all(Option::is_some) {
+                break;
+            }
+            // Dictionary codes are looked up once each.
+            let mut by_code: FxHashMap<u32, u32> = FxHashMap::default();
+            let missing = out.iter_mut().zip(sel).filter(|(code, _)| code.is_none());
+            match name.as_str() {
+                "stream" => {
+                    let sids = self.streams()?;
+                    for (code, &r) in missing {
+                        let sid = sids[r as usize];
+                        let text = || self.stream_names()[sid as usize].clone();
+                        *code = Some(*by_code.entry(sid).or_insert_with(|| intern(text())));
+                    }
+                }
+                "severity" => {
+                    let sevs = self.severities()?;
+                    for (code, &r) in missing {
+                        let sev = sevs[r as usize];
+                        let text = || u8_to_severity(sev).to_string();
+                        *code = Some(*by_code.entry(sev.into()).or_insert_with(|| intern(text())));
+                    }
+                }
+                _ => {
+                    let col = self.column(name)?;
+                    for (code, &r) in missing {
+                        let r = r as usize;
+                        if col.is_null(r)? {
+                            continue;
+                        }
+                        *code = Some(match &*col {
+                            Column::Dict { values, codes } => {
+                                let text = || values[codes[r] as usize].to_lossless_string();
+                                *by_code.entry(codes[r]).or_insert_with(|| intern(text()))
+                            }
+                            _ => intern(col.cell(r)?.to_lossless_string()),
+                        });
+                    }
+                }
+            }
+        }
+        Ok((values, out.into_iter().map(|c| c.unwrap_or(0)).collect()))
     }
 
     fn filter_column(
@@ -749,6 +863,112 @@ impl<'a> Execution<'a> {
         )
     }
 
+    fn series(&self, spec: &SeriesSpec) -> Result<Vec<Series>, SegmentError> {
+        /// Together with the limits on points, bounds the memory used.
+        const MAX_CELLS: usize = 5_000_000;
+        if spec.step_ns <= 0 || spec.range_ns <= 0 || spec.points == 0 {
+            return Err(SegmentError::Invalid(
+                "step, range, and points must be positive".into(),
+            ));
+        }
+        let max_series = MAX_CELLS / (spec.points + 1);
+        let too_many = || {
+            SegmentError::Invalid(format!(
+                "too many series: over {max_series} for {} points. Group by fewer labels, or use a larger step",
+                spec.points
+            ))
+        };
+        // Index of the first point at or after `t`.
+        let first_at = |t: i128| -> usize {
+            let after_start = t - i128::from(spec.start_ns);
+            let step = i128::from(spec.step_ns);
+            // Rounds up. Before the start is the first point.
+            let i = (after_start + step - 1).div_euclid(step).max(0);
+            usize::try_from(i).map_or(spec.points, |i| i.min(spec.points))
+        };
+        // Each row adds one over a run of points, stored as a step up and a step down.
+        type Steps = FxHashMap<Vec<String>, Vec<i64>>;
+        let add = |acc: &mut Steps, key: Vec<String>, steps: Vec<i64>| {
+            match acc.entry(key) {
+                Entry::Occupied(mut e) => {
+                    let total = e.get_mut().iter_mut().zip(steps);
+                    total.for_each(|(a, b)| *a += b);
+                }
+                Entry::Vacant(e) => _ = e.insert(steps),
+            }
+            if acc.len() > max_series {
+                Err(too_many())
+            } else {
+                Ok(())
+            }
+        };
+        let steps = self.blocks.par_iter().map(|&id| {
+            let mut groups: Vec<(Vec<String>, Vec<i64>)> = Vec::new();
+            let Some((block, sel)) = self.select(id)? else {
+                return Ok(groups);
+            };
+            // Combines the labels one at a time into a group number per row.
+            let mut keys: Vec<Vec<String>> = vec![Vec::new()];
+            let mut group_of = vec![0u32; sel.len()];
+            for label in &spec.by {
+                let (values, codes) = block.codes(label, &sel)?;
+                let mut numbers: FxHashMap<(u32, u32), u32> = FxHashMap::default();
+                let mut next = Vec::new();
+                for (group, code) in group_of.iter_mut().zip(codes) {
+                    *group = *numbers.entry((*group, code)).or_insert_with(|| {
+                        let mut key: Vec<String> = keys[*group as usize].clone();
+                        key.push(values[code as usize].clone());
+                        next.push(key);
+                        next.len() as u32 - 1
+                    });
+                }
+                if next.len() > max_series {
+                    return Err(too_many());
+                }
+                keys = next;
+            }
+            groups.extend(keys.into_iter().map(|k| (k, vec![0; spec.points + 1])));
+            let ts = block.ts()?;
+            for (&r, &group) in sel.iter().zip(&group_of) {
+                let t = i128::from(ts[r as usize]);
+                let steps = &mut groups[group as usize].1;
+                steps[first_at(t)] += 1;
+                steps[first_at(t + i128::from(spec.range_ns))] -= 1;
+            }
+            Ok(groups)
+        });
+        let total = steps
+            .try_fold(Steps::default, |mut acc, groups| {
+                for (key, steps) in groups? {
+                    add(&mut acc, key, steps)?;
+                }
+                Ok::<_, SegmentError>(acc)
+            })
+            .try_reduce(Steps::default, |mut a, b| {
+                for (key, steps) in b {
+                    add(&mut a, key, steps)?;
+                }
+                Ok(a)
+            })?;
+        let mut series: Vec<Series> = total
+            .into_iter()
+            .map(|(labels, steps)| {
+                let mut count = 0;
+                let counts = steps[..spec.points].iter().map(|step| {
+                    count += step;
+                    count as u64
+                });
+                Series {
+                    labels,
+                    points: counts.enumerate().filter(|&(_, n)| n > 0).collect(),
+                }
+            })
+            .filter(|s| !s.points.is_empty())
+            .collect();
+        series.sort_unstable_by(|a, b| a.labels.cmp(&b.labels));
+        Ok(series)
+    }
+
     /// Finds the rows a `limit` keeps, without building them.
     fn find_rows(&self, limit: usize) -> Result<Vec<Hit>, SegmentError> {
         let newest_first = self.opts.row_order == RowOrder::NewestFirst;
@@ -852,6 +1072,15 @@ fn merge_counts(a: FxHashMap<String, u64>, b: FxHashMap<String, u64>) -> FxHashM
     big
 }
 
+/// See `Database::estimate`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Estimate {
+    pub blocks: u64,
+    pub rows: u64,
+    /// Uncompressed.
+    pub bytes: u64,
+}
+
 /// `(segment, block)`.
 type BlockId = (usize, usize);
 
@@ -895,12 +1124,36 @@ impl Database {
                         .collect(),
                 }
             }
+            OutputStage::Series(spec) => QueryOutput::Series {
+                series: exec.series(spec)?,
+            },
             OutputStage::Rows { limit: 0 } => QueryOutput::Rows { rows: Vec::new() },
             OutputStage::Rows { limit } => QueryOutput::Rows {
                 rows: exec.build_rows(&exec.find_rows(*limit)?)?,
             },
         };
         Ok((output, exec.stats.snapshot()))
+    }
+
+    /// What a query would read, judging only from metadata.
+    pub fn estimate(&self, filters: &[Predicate]) -> Result<Estimate, SegmentError> {
+        let exec = Execution::new(self, filters, QueryOptions::default())?;
+        let mut estimate = Estimate::default();
+        for &id in &exec.blocks {
+            if exec
+                .root
+                .may_match(exec.segments[id.0].seg, id.1, exec.opts)
+            {
+                let meta = exec.meta(id);
+                let columns = meta.col_chunks.iter().chain(&meta.col_aux_chunks);
+                let envelope = [&meta.ts_chunk, &meta.stream_chunk, &meta.severity_chunk];
+                let chunks = columns.flatten().chain(envelope);
+                estimate.blocks += 1;
+                estimate.rows += meta.row_count as u64;
+                estimate.bytes += chunks.map(|c| u64::from(c.raw_len)).sum::<u64>();
+            }
+        }
+        Ok(estimate)
     }
 
     /// Calls `f` with every matching row in physical order, holding only a few blocks in memory.
