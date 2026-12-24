@@ -76,6 +76,12 @@ pub fn compress_chunk(
     codec: CompressionCodec,
     zstd_level: i32,
 ) -> Result<(Vec<u8>, u32), CodecError> {
+    if raw.len() > MAX_CHUNK_RAW_LEN {
+        // `decompress_chunk` would refuse it: fail now rather than commit an unreadable segment.
+        return Err(CodecError::Corrupt(
+            "chunk raw_len exceeds MAX_CHUNK_RAW_LEN",
+        ));
+    }
     let crc = crc32fast::hash(raw);
     let compressed = match codec {
         CompressionCodec::Zstd => zstd::bulk::compress(raw, zstd_level)

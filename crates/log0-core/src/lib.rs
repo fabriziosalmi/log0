@@ -16,11 +16,11 @@ pub mod types;
 
 pub use ingest::{IngestConfig, IngestStats, ingest_ndjson, ingest_ndjson_reader};
 pub use lifecycle::{
-    CompactReport, InspectReport, PruneReport, SegmentInfo, compact_segments, inspect_database,
-    prune_before,
+    CompactReport, InspectReport, PruneReport, SegmentInfo, compact_segments, count_compactable,
+    inspect_database, prune_before,
 };
-pub use ql::{OutputStage, Predicate, QueryOutput, QueryPlan, parse_query};
-pub use query::{Database, QueryOptions, QueryStats};
+pub use ql::{OutputStage, Predicate, QueryOutput, QueryPlan, parse_query, split_pipeline};
+pub use query::{Database, QueryOptions, QueryStats, RowOrder};
 pub use s3::{ArchiveReport, RemoteSegmentPointer, archive_segments_to_s3};
 pub use segment::{DecodedBlock, SegmentBuilder, SegmentError, SegmentManifest, SegmentReader};
 pub use types::{CellValue, ColumnType, CompressionCodec};

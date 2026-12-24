@@ -590,6 +590,7 @@ dependencies = [
  "memmap2",
  "rayon",
  "regex",
+ "regex-syntax",
  "rustc-hash",
  "serde",
  "serde_json",

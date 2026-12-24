@@ -13,11 +13,12 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::encoding::{
-    CodecError, compress_chunk, decode_bool_col, decode_dict_ip_col, decode_dict_str_col,
-    decode_f64_col, decode_i64_col, decode_ip_col, decode_raw_str_col, decode_rle_u8,
-    decode_rle_u32, decode_ts_dod, decode_uuid_or_str_col, decompress_chunk, encode_bool_col,
-    encode_dict_ip_col, encode_dict_str_col, encode_f64_col, encode_i64_col, encode_ip_col,
-    encode_raw_str_col, encode_rle_u8, encode_rle_u32, encode_ts_dod, encode_uuid_or_str_col,
+    CodecError, MAX_CHUNK_RAW_LEN, compress_chunk, decode_bool_col, decode_dict_ip_col,
+    decode_dict_str_col, decode_f64_col, decode_i64_col, decode_ip_col, decode_raw_str_col,
+    decode_rle_u8, decode_rle_u32, decode_ts_dod, decode_uuid_or_str_col, decompress_chunk,
+    encode_bool_col, encode_dict_ip_col, encode_dict_str_col, encode_f64_col, encode_i64_col,
+    encode_ip_col, encode_raw_str_col, encode_rle_u8, encode_rle_u32, encode_ts_dod,
+    encode_uuid_or_str_col,
 };
 use crate::skip_index::{SplitBlockBloom, ZoneMap};
 use crate::template::{
@@ -184,6 +185,9 @@ impl SegmentBuilder {
 
         let mut overflow: Option<serde_json::Map<String, serde_json::Value>> = None;
         for (name, val) in fields {
+            if matches!(val, CellValue::Null) && !self.col_map.contains_key(&name) {
+                continue;
+            }
             if let Some(cidx) = self.intern_col(&name, row_idx) {
                 if self.col_values[cidx].len() == row_idx {
                     self.col_values[cidx].push(val);
@@ -192,14 +196,7 @@ impl SegmentBuilder {
                 }
             } else {
                 let map = overflow.get_or_insert_with(serde_json::Map::new);
-                let jv = match val {
-                    CellValue::Null => serde_json::Value::Null,
-                    CellValue::Int64(v) => serde_json::Value::from(v),
-                    CellValue::Float64(v) => serde_json::Value::from(v),
-                    CellValue::Bool(v) => serde_json::Value::from(v),
-                    CellValue::Str(s) => serde_json::Value::from(s),
-                };
-                map.insert(name, jv);
+                map.insert(name, val.to_json());
             }
         }
 
@@ -290,6 +287,34 @@ impl SegmentBuilder {
         }
     }
 
+    /// Splits sorted rows into micro-blocks of at most `block_rows` rows, closing a block early
+    /// when its text would push a column chunk towards `MAX_CHUNK_RAW_LEN`.
+    fn block_ranges(&self, order: &[usize]) -> Vec<(usize, usize)> {
+        const MAX_BLOCK_TEXT_BYTES: usize = MAX_CHUNK_RAW_LEN / 2;
+        let max_rows = self.block_rows.max(1);
+        let mut ranges = Vec::with_capacity(order.len().div_ceil(max_rows));
+        let mut start = 0usize;
+        let mut bytes = 0usize;
+        for (i, &r) in order.iter().enumerate() {
+            let row_bytes: usize = self
+                .col_values
+                .iter()
+                .map(|col| match &col[r] {
+                    CellValue::Str(s) => s.len(),
+                    _ => 0,
+                })
+                .sum();
+            if i > start && (i - start >= max_rows || bytes + row_bytes > MAX_BLOCK_TEXT_BYTES) {
+                ranges.push((start, i));
+                start = i;
+                bytes = 0;
+            }
+            bytes += row_bytes;
+        }
+        ranges.push((start, order.len()));
+        ranges
+    }
+
     pub fn flush(self, seg_dir: &Path) -> Result<(SegmentManifest, u64), SegmentError> {
         fs::create_dir_all(seg_dir)?;
         let nrows = self.ts.len();
@@ -325,7 +350,8 @@ impl SegmentBuilder {
                         }
                         _ => {
                             tids.push(RAW_FALLBACK_TID);
-                            all_params.push(vec![String::new()]);
+                            // Zero params = null, distinct from an empty message.
+                            all_params.push(Vec::new());
                         }
                     }
                 }
@@ -345,10 +371,7 @@ impl SegmentBuilder {
             .collect();
 
         // 4. Encode + compress micro-blocks & build zone maps + Split-block Bloom filters in parallel
-        let block_ranges: Vec<(usize, usize)> = (0..nrows)
-            .step_by(self.block_rows)
-            .map(|start| (start, (start + self.block_rows).min(nrows)))
-            .collect();
+        let block_ranges = self.block_ranges(&order);
 
         let codec = self.codec;
         let zstd_level = self.zstd_level;
@@ -995,7 +1018,7 @@ impl SegmentReader {
                                 .zip(params)
                                 .map(|(tid, p)| {
                                     if tid == RAW_FALLBACK_TID {
-                                        CellValue::Str(p.into_iter().next().unwrap_or_default())
+                                        p.into_iter().next().map_or(CellValue::Null, CellValue::Str)
                                     } else {
                                         let refs: Vec<&str> =
                                             p.iter().map(String::as_str).collect();

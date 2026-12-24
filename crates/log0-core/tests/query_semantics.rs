@@ -1,0 +1,430 @@
+// SPDX-FileCopyrightText: 2026 Fabrizio Salmi <https://github.com/fabriziosalmi>
+// SPDX-License-Identifier: Apache-2.0
+
+//! End-to-end query correctness: every query is checked against the ingested rows.
+
+use std::path::{Path, PathBuf};
+
+use log0_core::time::{epoch_to_ns, format_rfc3339_ns, parse_rfc3339_ns};
+use log0_core::{
+    Database, IngestConfig, OutputStage, QueryOptions, QueryOutput, QueryPlan, RowOrder,
+    compact_segments, ingest_ndjson_reader, parse_query,
+};
+use serde_json::Value;
+
+struct TestDb(PathBuf);
+
+impl TestDb {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("log0-qs-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        Self(dir)
+    }
+
+    fn with(name: &str, lines: &[&str]) -> Self {
+        let db = Self::new(name);
+        db.ingest(lines.join("\n").as_bytes(), &IngestConfig::default());
+        db
+    }
+
+    fn ingest(&self, data: &[u8], cfg: &IngestConfig) {
+        ingest_ndjson_reader(&mut std::io::Cursor::new(data), &self.0, cfg).unwrap();
+    }
+
+    fn run(&self, q: &str) -> QueryOutput {
+        Database::open(&self.0)
+            .unwrap()
+            .execute_query(q, QueryOptions::default())
+            .unwrap_or_else(|e| panic!("{q}: {e}"))
+            .0
+    }
+
+    fn count(&self, filter: &str) -> u64 {
+        match self.run(&format!("{filter} | count")) {
+            QueryOutput::Count { count } => count,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn rows(&self, q: &str) -> Vec<Value> {
+        match self.run(q) {
+            QueryOutput::Rows { rows } => rows,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn names(&self) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(&self.0)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        v.sort();
+        v
+    }
+}
+
+impl Drop for TestDb {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Fast paths assume a column type, which is inferred from the data and may be different.
+#[test]
+fn fast_paths_accept_any_inferred_column_type() {
+    let db = TestDb::with(
+        "types",
+        &[
+            r#"{"ts":"2026-01-01T00:00:01Z","stream":"a","trace_id":"t1","client_ip":"10.0.0.1","status":500,"latency_ms":1.5,"msg":"m1","uri":7}"#,
+            r#"{"ts":"2026-01-01T00:00:02Z","stream":"a","trace_id":"t1","client_ip":"-","status":500,"latency_ms":900.5,"msg":42,"uri":"/x"}"#,
+            r#"{"ts":"2026-01-01T00:00:03Z","stream":"a","trace_id":"t1","client_ip":"-","status":200,"latency_ms":3,"msg":"m3","uri":"/x"}"#,
+            r#"{"ts":"2026-01-01T00:00:04Z","stream":"a","trace_id":"t1","status":200,"latency_ms":3,"msg":"m4","uri":"/y"}"#,
+        ],
+    );
+    let window = "ts>=2026-01-01T00:00:00Z ts<2026-01-02T00:00:00Z";
+    for (filter, expected) in [
+        ("trace_id=t1", 4),
+        ("client_ip=10.0.0.1", 1),
+        ("client_ip=\"-\"", 2),
+        ("latency_ms>100 status>=500", 1),
+        ("latency_ms>100", 1),
+        ("latency_ms>0.5", 4),
+        ("latency_ms=1.5", 1),
+        ("latency_ms=3", 2),
+        ("msg~m", 3),
+        ("msg~4 msg~2", 1),
+        ("uri=~\"^/x$\"", 2),
+        (&format!("{window} client_ip in 10.0.0.0/8"), 1),
+        (&format!("{window} stream=a latency_ms>100 msg~42"), 1),
+    ] {
+        assert_eq!(db.count(filter), expected, "{filter}");
+    }
+    let QueryOutput::TopK { entries } = db.run("* | topk 5 client_ip") else {
+        panic!()
+    };
+    // The row without a client_ip is not counted under an empty key.
+    assert_eq!(entries, [("-".to_string(), 2), ("10.0.0.1".to_string(), 1)]);
+}
+
+#[test]
+fn numeric_strings_from_type_drift_still_compare_as_numbers() {
+    let db = TestDb::with(
+        "drift",
+        &[
+            r#"{"n":5}"#,
+            r#"{"n":"7"}"#,
+            r#"{"n":"x"}"#,
+            r#"{"n":18446744073709551615}"#,
+        ],
+    );
+    assert_eq!(db.count("n>=5"), 3);
+    assert_eq!(db.count("n<6.5"), 1);
+    assert_eq!(db.count("n=18446744073709551615"), 1);
+}
+
+#[test]
+fn query_syntax() {
+    let db = TestDb::with(
+        "syntax",
+        &[
+            r#"{"ts":"2026-01-01T00:00:01Z","stream":"a","severity":"ERROR","status":1,"msg":"a>=b | c=~d","uri":"/p/12"}"#,
+            r#"{"ts":"2026-01-01T00:00:02Z","stream":"b","severity":"warning","status":2,"msg":"say \"hi\"","uri":"/p/xy"}"#,
+        ],
+    );
+    for (filter, expected) in [
+        (r#"msg~"a>=b""#, 1),
+        (r#"msg="a>=b | c=~d""#, 1),
+        (r#"msg~"say \"hi\"""#, 1),
+        (r#"uri=~"^/p/\d+$""#, 1),
+        (r#"uri=~"^/p/\\d+$""#, 1),
+        ("severity=error", 1),
+        ("severity=WARN", 1),
+        ("severity=warning", 1),
+        ("severity=eror", 0),
+        ("severity=~\"^(error|warn)$\"", 2),
+        ("severity~err", 1),
+        ("stream=~\"a|b\"", 2),
+        ("ts=2026-01-01T00:00:02Z", 1),
+        ("ts>=2026-01-01T01:00:02+01:00", 1),
+        ("ts>=1767225602", 1),
+    ] {
+        assert_eq!(db.count(filter), expected, "{filter}");
+    }
+    for invalid in ["status!=1", "msg!~x", "=x", "status>abc", "status>nan"] {
+        assert!(parse_query(invalid).is_err(), "{invalid}");
+    }
+    assert!(db.rows("* | limit 0").is_empty());
+}
+
+#[test]
+fn timestamps_and_envelope_aliases() {
+    let ns = |s: &str| parse_rfc3339_ns(s).unwrap();
+    let base = ns("2026-01-01T00:00:00Z");
+    for s in [
+        "2026-01-01T02:00:00+02:00",
+        "2025-12-31T19:30:00-0430",
+        "2026-01-01T02:00:00.000+02",
+        "2026-01-01T00:00:00",
+        "2026-01-01 00:00:00.0000000009Z",
+    ] {
+        assert_eq!(ns(s), base, "{s}");
+    }
+    for s in [
+        "2026-02-30T00:00:00Z",
+        "2026-01-01T00:00:00.Z",
+        "2026-01-01T00:00:00+2",
+        "2026-01-01T00:00:00Zjunk",
+        "+026-01-01T00:00:00Z",
+    ] {
+        assert_eq!(parse_rfc3339_ns(s), None, "{s}");
+    }
+    for unit in [1, 1_000, 1_000_000, 1_000_000_000] {
+        assert_eq!(epoch_to_ns(1_767_225_600 * unit), base);
+    }
+
+    let db = TestDb::with(
+        "aliases",
+        &[
+            r#"{"@timestamp":"2026-01-01T00:00:00Z","message":"a"}"#,
+            r#"{"level":"error","ts":1767225600.25,"msg":"caddy"}"#,
+            r#"{"ts":"2026-01-01T01:00:00.5+01:00","msg":"esc\n"}"#,
+            r#"10.0.0.1 - - [31/Dec/2025:17:00:00 -0700] "GET /x HTTP/1.1" 200 12"#,
+        ],
+    );
+    assert_eq!(
+        db.count("ts>=2026-01-01T00:00:00Z ts<2026-01-01T00:00:01Z"),
+        4
+    );
+    assert_eq!(db.count("severity=error"), 1);
+
+    // No usable timestamp: ingestion time, not 1970. `time` here is a duration.
+    let db = TestDb::with("notime", &[r#"{"time":0.034,"msg":"x"}"#, r#"{"ts":"?"}"#]);
+    assert_eq!(db.count("ts>=2026-01-01T00:00:00Z"), 2);
+    assert_eq!(db.count("time>0.03"), 1);
+}
+
+#[test]
+fn malformed_lines_do_not_abort_ingestion() {
+    let db = TestDb::new("malformed");
+    db.ingest(
+        b"plain\n{\"trunc\":\nbad \xff byte\n{\"msg\":\"ok\"}\r\n\n",
+        &IngestConfig::default(),
+    );
+    assert_eq!(db.count("*"), 4);
+    assert_eq!(db.count("msg~trunc"), 1);
+    assert_eq!(db.count("msg~byte"), 1);
+}
+
+#[test]
+fn null_message_is_not_an_empty_message() {
+    let db = TestDb::with("null", &[r#"{"msg":""}"#, r#"{"k":1}"#, r#"{"msg":"x"}"#]);
+    let with_msg = |rows: Vec<Value>| rows.iter().filter(|r| r.get("msg").is_some()).count();
+    assert_eq!(with_msg(db.rows("*")), 2);
+}
+
+#[test]
+fn oversized_blocks_are_split_and_stay_readable() {
+    // 200 rows x 1 MiB exceed the 128 MiB chunk limit within a single 65,536-row block.
+    let db = TestDb::new("bigrows");
+    let mut data = Vec::new();
+    for i in 0..200 {
+        data.extend_from_slice(format!("{{\"id\":{i},\"blob\":\"").as_bytes());
+        data.resize(data.len() + (1 << 20), b'a' + (i % 26) as u8);
+        data.extend_from_slice(b"\"}\n");
+    }
+    db.ingest(&data, &IngestConfig::default());
+    assert_eq!(db.count("blob~zzz"), 7);
+}
+
+#[test]
+fn time_ordered_rows() {
+    let db = TestDb::new("order");
+    let cfg = IngestConfig {
+        max_segment_rows: 50,
+        block_rows: 16,
+        ..IngestConfig::default()
+    };
+    // Interleaved streams, and time not monotonic across segments.
+    let data: String = (0..200i64)
+        .map(|i| {
+            let ts = format_rfc3339_ns(epoch_to_ns(1_767_225_600 + (i * 73) % 200));
+            format!(
+                "{{\"ts\":\"{ts}\",\"stream\":\"s{}\",\"n\":{}}}\n",
+                i % 3,
+                (i * 73) % 200
+            )
+        })
+        .collect();
+    db.ingest(data.as_bytes(), &cfg);
+    let get = |row_order, limit| -> Vec<i64> {
+        let plan = QueryPlan {
+            filters: vec![],
+            stage: OutputStage::Rows { limit },
+        };
+        let opts = QueryOptions {
+            row_order,
+            ..QueryOptions::default()
+        };
+        let db = Database::open(&db.0).unwrap();
+        match db.execute_plan(&plan, opts).unwrap().0 {
+            QueryOutput::Rows { rows } => rows.iter().map(|r| r["n"].as_i64().unwrap()).collect(),
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(
+        get(RowOrder::NewestFirst, 7),
+        [199, 198, 197, 196, 195, 194, 193]
+    );
+    assert_eq!(get(RowOrder::OldestFirst, 7), [0, 1, 2, 3, 4, 5, 6]);
+    assert_eq!(get(RowOrder::NewestFirst, 1000).len(), 200);
+}
+
+fn small_cfg(max_columns: usize) -> IngestConfig {
+    IngestConfig {
+        max_segment_rows: 10,
+        max_columns,
+        ..IngestConfig::default()
+    }
+}
+
+#[test]
+fn compaction_converges_and_preserves_rows() {
+    let db = TestDb::new("compact");
+    let line = |i: usize| {
+        let extra: String = (0..12).map(|k| format!(",\"k{k}\":\"v{i}\"")).collect();
+        format!("{{\"ts\":{},\"n\":{i}{extra}}}\n", 1_767_225_600 + i)
+    };
+    let cfg = small_cfg(8);
+    let data: String = (0..45).map(line).collect();
+    db.ingest(data.as_bytes(), &cfg);
+    let sorted = |mut v: Vec<Value>| {
+        v.sort_by_key(|r| r["n"].as_i64());
+        v
+    };
+    let before = sorted(db.rows("* | limit 100"));
+
+    let rep = compact_segments(&db.0, 20, &cfg).unwrap();
+    assert_eq!((rep.segments_before, rep.segments_after), (5, 3));
+    assert_eq!(rep.rows_compacted, 45);
+    // Overflow columns survive unchanged instead of nesting into each other.
+    assert_eq!(sorted(db.rows("* | limit 100")), before);
+
+    // Full segments are not rewritten again.
+    let names = db.names();
+    let rep = compact_segments(&db.0, 20, &cfg).unwrap();
+    assert_eq!((rep.segments_after, rep.rows_compacted), (3, 0));
+    assert_eq!(db.names(), names);
+}
+
+#[test]
+fn failed_compaction_leaves_the_database_untouched() {
+    let db = TestDb::new("compactfail");
+    let cfg = small_cfg(256);
+    let data: String = (0..45).map(|i| format!("{{\"n\":{i}}}\n")).collect();
+    db.ingest(data.as_bytes(), &cfg);
+    corrupt(&db.0.join("seg_000004/data.l0b"));
+    let names = db.names();
+    assert!(compact_segments(&db.0, 20, &cfg).is_err());
+    assert_eq!(db.names(), names);
+}
+
+fn corrupt(path: &Path) {
+    let mut data = std::fs::read(path).unwrap();
+    data.iter_mut().for_each(|b| *b ^= 0xff);
+    std::fs::write(path, data).unwrap();
+}
+
+/// Differential test: template pruning must agree with a plain scan of the original strings.
+#[test]
+fn substring_and_regex_queries_match_a_naive_scan() {
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut rnd = move |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    let words = [
+        "a", "ab", "after", "1", "12", "x9", "9x", "seconds", "é1", "", "b", "9",
+    ];
+    let segs = ["api", "v1", "v2", "12", "345", "ab12", "a", "x", "1", "é٣"];
+    let mut msgs = Vec::new();
+    let mut uris = Vec::new();
+    for _ in 0..400 {
+        let m: Vec<&str> = (0..1 + rnd(5)).map(|_| words[rnd(words.len())]).collect();
+        msgs.push(m.join(" "));
+        let u: String = (0..1 + rnd(4))
+            .map(|_| format!("{}{}", ["/", "/", "?", "="][rnd(4)], segs[rnd(segs.len())]))
+            .collect();
+        uris.push(format!("/{}", u.trim_start_matches('/')));
+    }
+    let data: String = msgs
+        .iter()
+        .zip(&uris)
+        .map(|(m, u)| format!("{}\n", serde_json::json!({"msg": m, "uri": u})))
+        .collect();
+    let db = TestDb::new("diff");
+    // Small segments give each template table tight, varied parameter bounds.
+    db.ingest(data.as_bytes(), &small_cfg(256));
+
+    let database = Database::open(&db.0).unwrap();
+    let count = |filter: &str| match database
+        .execute_query(&format!("{filter} | count"), QueryOptions::default())
+        .unwrap()
+        .0
+    {
+        QueryOutput::Count { count } => count as usize,
+        other => panic!("{other:?}"),
+    };
+
+    for _ in 0..1500 {
+        // A random slice of a real message, so that most needles do occur.
+        let chars: Vec<char> = msgs[rnd(msgs.len())].chars().collect();
+        let from = rnd(chars.len() + 1);
+        let to = from + rnd(chars.len() - from + 1);
+        let needle: String = chars[from..to].iter().collect();
+        let expected = msgs.iter().filter(|m| m.contains(&needle)).count();
+        assert_eq!(count(&format!("msg~\"{needle}\"")), expected, "{needle:?}");
+    }
+
+    let atoms = [
+        "/",
+        "/api",
+        "/a",
+        "v[12]",
+        "v",
+        "[0-9]+",
+        r"\d+",
+        "[a-z0-9]+",
+        "1",
+        "12",
+        "x",
+        "/12",
+        "(a|/api)",
+        "|",
+        ".*",
+        "é",
+        r"\b",
+        "(?i:API)",
+    ];
+    let quantifiers = ["", "", "", "", "*", "?", "{0,2}"];
+    for _ in 0..3000 {
+        let mut re = String::from(["", "^", "^", "^/"][rnd(4)]);
+        for _ in 0..1 + rnd(4) {
+            let atom = atoms[rnd(atoms.len())];
+            re.push_str(atom);
+            if atom != "|" && !atom.ends_with(['+', '*']) {
+                re.push_str(quantifiers[rnd(quantifiers.len())]);
+            }
+        }
+        re.push_str(["", "$", "[0-9]+$", r"\d+$", "/[0-9]+$"][rnd(5)]);
+        let Ok(compiled) = regex::bytes::Regex::new(&re) else {
+            continue;
+        };
+        let expected = uris
+            .iter()
+            .filter(|u| compiled.is_match(u.as_bytes()))
+            .count();
+        assert_eq!(count(&format!("uri=~\"{re}\"")), expected, "{re}");
+    }
+}

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Fabrizio Salmi <https://github.com/fabriziosalmi>
 // SPDX-License-Identifier: Apache-2.0
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::net::Ipv4Addr;
 
@@ -8,10 +9,12 @@ use memchr::memmem;
 use regex::bytes::Regex as BytesRegex;
 use serde::Serialize;
 
-use crate::query::{Database, QueryOptions, QueryStats};
-use crate::segment::SegmentError;
-use crate::time::{format_rfc3339_ns, parse_rfc3339_ns};
-use crate::types::CellValue;
+use crate::query::{Database, QueryOptions, QueryStats, RowOrder};
+use crate::segment::{DecodedBlock, SegmentError};
+use crate::time::{epoch_to_ns, format_rfc3339_ns, parse_rfc3339_ns};
+use crate::types::{
+    CellValue, ColumnType, parse_canonical_ip, severity_query_code, severity_to_u8,
+};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CmpOp {
@@ -22,7 +25,7 @@ pub enum CmpOp {
     Lte,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Predicate {
     Eq {
         field: String,
@@ -32,6 +35,12 @@ pub enum Predicate {
         field: String,
         op: CmpOp,
         value: i64,
+    },
+    /// Numeric comparison against a non-integer literal.
+    FloatCmp {
+        field: String,
+        op: CmpOp,
+        value: f64,
     },
     TsCmp {
         op: CmpOp,
@@ -59,7 +68,7 @@ pub enum OutputStage {
     Rows { limit: usize },
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct QueryPlan {
     pub filters: Vec<Predicate>,
     pub stage: OutputStage,
@@ -83,7 +92,8 @@ pub enum QueryOutput {
     },
 }
 
-/// Tokenizes a filter expression respecting double-quoted strings.
+/// Tokenizes a filter expression respecting double-quoted strings. Inside quotes only `\"` and
+/// `\\` are escapes: any other backslash is literal, so regexes like `"\d+\.php"` work as typed.
 fn tokenize_filter(input: &str) -> Result<Vec<String>, SegmentError> {
     let mut tokens = Vec::new();
     let mut cur = String::new();
@@ -93,8 +103,9 @@ fn tokenize_filter(input: &str) -> Result<Vec<String>, SegmentError> {
     while let Some(ch) = chars.next() {
         if in_quotes {
             if ch == '\\' {
-                if let Some(next) = chars.next() {
-                    cur.push(next);
+                match chars.peek() {
+                    Some('"' | '\\') => cur.extend(chars.next()),
+                    _ => cur.push('\\'),
                 }
             } else if ch == '"' {
                 cur.push('"');
@@ -158,27 +169,36 @@ fn parse_duration_secs(s: &str) -> Result<i64, SegmentError> {
     Ok(secs)
 }
 
-/// Parses a pipe query string:
-///   `<filters> [| count | topk <N> <field> | histogram <interval> | limit <N>]`
-pub fn parse_query(input: &str) -> Result<QueryPlan, SegmentError> {
-    // Split on top-level `|` outside quotes
+/// Splits a query on top-level `|`, ignoring pipes inside double-quoted strings.
+/// The first part is the filter expression, the others are the pipe stages.
+pub fn split_pipeline(input: &str) -> Result<Vec<String>, SegmentError> {
     let mut parts = Vec::new();
     let mut cur = String::new();
     let mut in_quotes = false;
-    for ch in input.chars() {
+    let mut chars = input.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '|' && !in_quotes {
+            parts.push(std::mem::take(&mut cur));
+            continue;
+        }
+        cur.push(ch);
         if ch == '"' {
             in_quotes = !in_quotes;
-            cur.push(ch);
-        } else if ch == '|' && !in_quotes {
-            parts.push(std::mem::take(&mut cur));
-        } else {
-            cur.push(ch);
+        } else if ch == '\\' && in_quotes {
+            cur.extend(chars.next());
         }
     }
     if in_quotes {
         return Err(SegmentError::Invalid("unterminated quote in query".into()));
     }
     parts.push(cur);
+    Ok(parts)
+}
+
+/// Parses a pipe query string:
+///   `<filters> [| count | topk <N> <field> | histogram <interval> | limit <N>]`
+pub fn parse_query(input: &str) -> Result<QueryPlan, SegmentError> {
+    let parts = split_pipeline(input)?;
 
     let filter_str = parts[0].trim();
     let mut filters = Vec::new();
@@ -209,34 +229,7 @@ pub fn parse_query(input: &str) -> Result<QueryPlan, SegmentError> {
                 continue;
             }
 
-            if let Some((f, v)) = tok.split_once("=~") {
-                filters.push(Predicate::Regex {
-                    field: f.to_string(),
-                    pattern: unquote(v),
-                });
-            } else if let Some((f, v)) = tok.split_once(">=") {
-                parse_cmp_pred(f, CmpOp::Gte, &unquote(v), &mut filters)?;
-            } else if let Some((f, v)) = tok.split_once("<=") {
-                parse_cmp_pred(f, CmpOp::Lte, &unquote(v), &mut filters)?;
-            } else if let Some((f, v)) = tok.split_once('>') {
-                parse_cmp_pred(f, CmpOp::Gt, &unquote(v), &mut filters)?;
-            } else if let Some((f, v)) = tok.split_once('<') {
-                parse_cmp_pred(f, CmpOp::Lt, &unquote(v), &mut filters)?;
-            } else if let Some((f, v)) = tok.split_once('~') {
-                filters.push(Predicate::Contains {
-                    field: f.to_string(),
-                    substring: unquote(v),
-                });
-            } else if let Some((f, v)) = tok.split_once('=') {
-                filters.push(Predicate::Eq {
-                    field: f.to_string(),
-                    value: unquote(v),
-                });
-            } else {
-                return Err(SegmentError::Invalid(format!(
-                    "cannot parse filter token: {tok}"
-                )));
-            }
+            parse_filter_token(tok, &mut filters)?;
             i += 1;
         }
     }
@@ -300,45 +293,240 @@ pub fn parse_query(input: &str) -> Result<QueryPlan, SegmentError> {
     Ok(QueryPlan { filters, stage })
 }
 
-fn parse_cmp_pred(
-    field: &str,
-    op: CmpOp,
-    val: &str,
-    out: &mut Vec<Predicate>,
-) -> Result<(), SegmentError> {
-    if field == "ts" {
-        let ts_ns = parse_rfc3339_ns(val)
-            .or_else(|| val.parse::<i64>().ok())
-            .ok_or_else(|| SegmentError::Invalid(format!("invalid timestamp: {val}")))?;
-        out.push(Predicate::TsCmp { op, ts_ns });
-    } else {
-        let num: i64 = val
-            .parse()
-            .map_err(|_| SegmentError::Invalid(format!("expected integer for {field}: {val}")))?;
-        out.push(Predicate::NumCmp {
-            field: field.to_string(),
-            op,
-            value: num,
-        });
+/// Parses `<field><op><value>`. The operator is the first one in the token, so operator
+/// characters inside the value are plain text.
+fn parse_filter_token(tok: &str, out: &mut Vec<Predicate>) -> Result<(), SegmentError> {
+    let bad = || SegmentError::Invalid(format!("cannot parse filter token: {tok}"));
+    let op_at = tok
+        .find(['=', '<', '>', '~', '!', '"'])
+        .filter(|&i| i > 0)
+        .ok_or_else(bad)?;
+    let (field, rest) = tok.split_at(op_at);
+    const OPS: [&str; 9] = ["=~", ">=", "<=", "!=", "!~", ">", "<", "~", "="];
+    let op = OPS
+        .into_iter()
+        .find(|op| rest.starts_with(op))
+        .ok_or_else(bad)?;
+    let value = unquote(&rest[op.len()..]);
+    let field = field.to_string();
+    match op {
+        "=~" => out.push(Predicate::Regex {
+            field,
+            pattern: value,
+        }),
+        "~" => out.push(Predicate::Contains {
+            field,
+            substring: value,
+        }),
+        "=" if field == "ts" => out.push(cmp_pred(field, CmpOp::Eq, &value)?),
+        "=" => out.push(Predicate::Eq { field, value }),
+        ">=" => out.push(cmp_pred(field, CmpOp::Gte, &value)?),
+        "<=" => out.push(cmp_pred(field, CmpOp::Lte, &value)?),
+        ">" => out.push(cmp_pred(field, CmpOp::Gt, &value)?),
+        "<" => out.push(cmp_pred(field, CmpOp::Lt, &value)?),
+        _ => {
+            return Err(SegmentError::Invalid(format!(
+                "negation is not supported: {tok}"
+            )));
+        }
     }
     Ok(())
 }
 
-/// Extracts an anchored literal prefix from a regex like `^/api/v[12]/...` -> `Some("/api/v")`.
-fn extract_anchored_prefix(pattern: &str) -> Option<String> {
-    let rest = pattern.strip_prefix('^')?;
-    let mut pfx = String::new();
-    for ch in rest.chars() {
-        if matches!(
-            ch,
-            '[' | ']' | '(' | ')' | '{' | '}' | '.' | '*' | '+' | '?' | '|' | '\\' | '$' | '^'
-        ) {
-            break;
-        }
-        pfx.push(ch);
+fn cmp_pred(field: String, op: CmpOp, val: &str) -> Result<Predicate, SegmentError> {
+    if field == "ts" {
+        let ts_ns = parse_rfc3339_ns(val)
+            .or_else(|| val.parse().ok().map(epoch_to_ns))
+            .ok_or_else(|| SegmentError::Invalid(format!("invalid timestamp: {val}")))?;
+        return Ok(Predicate::TsCmp { op, ts_ns });
     }
-    if pfx.is_empty() { None } else { Some(pfx) }
+    if let Ok(value) = val.parse::<i64>() {
+        return Ok(Predicate::NumCmp { field, op, value });
+    }
+    match val.parse::<f64>() {
+        Ok(value) if value.is_finite() => Ok(Predicate::FloatCmp { field, op, value }),
+        _ => Err(SegmentError::Invalid(format!(
+            "expected a number for {field}: {val}"
+        ))),
+    }
 }
+
+fn cmp_matches<T: PartialOrd>(op: &CmpOp, a: &T, b: &T) -> bool {
+    match op {
+        CmpOp::Eq => a == b,
+        CmpOp::Gt => a > b,
+        CmpOp::Gte => a >= b,
+        CmpOp::Lt => a < b,
+        CmpOp::Lte => a <= b,
+    }
+}
+
+/// Numeric value of a cell. Columns whose type drifted within a segment are stored as text,
+/// so numeric strings compare as numbers.
+fn cell_number(cell: &CellValue) -> Option<CellValue> {
+    match cell {
+        CellValue::Int64(_) | CellValue::Float64(_) => Some(cell.clone()),
+        CellValue::Str(s) => s
+            .parse()
+            .map(CellValue::Int64)
+            .ok()
+            .or_else(|| s.parse().map(CellValue::Float64).ok()),
+        _ => None,
+    }
+}
+
+/// Row-wise access to a decoded block by field name, including the fixed envelope.
+struct BlockView<'a> {
+    blk: &'a DecodedBlock,
+    cols: HashMap<&'a str, &'a [CellValue]>,
+}
+
+impl<'a> BlockView<'a> {
+    fn new(blk: &'a DecodedBlock) -> Self {
+        let cols = blk
+            .columns
+            .iter()
+            .map(|(n, v)| (n.as_str(), v.as_slice()))
+            .collect();
+        Self { blk, cols }
+    }
+
+    fn cell(&self, field: &str, r: usize) -> Option<&'a CellValue> {
+        self.cols
+            .get(field)
+            .map(|vals| &vals[r])
+            .filter(|c| !matches!(c, CellValue::Null))
+    }
+
+    /// Text of a field, or `None` when it is null or missing.
+    fn text(&self, field: &str, r: usize) -> Option<Cow<'a, str>> {
+        match field {
+            "stream" => Some(Cow::Borrowed(self.blk.streams[r].as_str())),
+            "severity" => Some(Cow::Borrowed(self.blk.severities[r])),
+            _ => self.cell(field, r).map(|c| match c {
+                CellValue::Str(s) => Cow::Borrowed(s.as_str()),
+                other => Cow::Owned(other.to_lossless_string()),
+            }),
+        }
+    }
+
+    fn row_json(&self, r: usize) -> serde_json::Value {
+        let mut obj = serde_json::Map::new();
+        obj.insert("ts".into(), format_rfc3339_ns(self.blk.ts[r]).into());
+        obj.insert("stream".into(), self.blk.streams[r].as_str().into());
+        obj.insert("severity".into(), self.blk.severities[r].into());
+        for (name, vals) in &self.blk.columns {
+            if !matches!(vals[r], CellValue::Null) {
+                obj.insert(name.clone(), vals[r].to_json());
+            }
+        }
+        serde_json::Value::Object(obj)
+    }
+}
+
+/// A predicate with its regex, CIDR, and severity operands resolved once per query.
+enum Compiled<'p> {
+    Plain(&'p Predicate),
+    Severity(Option<u8>),
+    Regex(&'p str, BytesRegex),
+    Cidr(&'p str, u32, u32),
+}
+
+impl<'p> Compiled<'p> {
+    fn new(p: &'p Predicate) -> Result<Self, SegmentError> {
+        Ok(match p {
+            Predicate::Eq { field, value } if field == "severity" => {
+                Compiled::Severity(severity_query_code(value))
+            }
+            Predicate::Regex { field, pattern } => Compiled::Regex(
+                field,
+                BytesRegex::new(pattern)
+                    .map_err(|e| SegmentError::Invalid(format!("regex: {e}")))?,
+            ),
+            Predicate::Cidr { field, cidr } => {
+                let (net, mask) = parse_ipv4_cidr(cidr)?;
+                Compiled::Cidr(field, net, mask)
+            }
+            other => Compiled::Plain(other),
+        })
+    }
+
+    fn matches(&self, view: &BlockView<'_>, r: usize) -> bool {
+        match self {
+            Compiled::Severity(code) => {
+                code.is_some_and(|c| severity_to_u8(view.blk.severities[r]) == c)
+            }
+            Compiled::Regex(field, re) => view
+                .text(field, r)
+                .is_some_and(|s| re.is_match(s.as_bytes())),
+            Compiled::Cidr(field, net, mask) => view
+                .text(field, r)
+                .and_then(|s| s.parse::<Ipv4Addr>().ok())
+                .is_some_and(|ip| (u32::from(ip) & mask) == *net),
+            Compiled::Plain(p) => match p {
+                Predicate::TsCmp { op, ts_ns } => cmp_matches(op, &view.blk.ts[r], ts_ns),
+                Predicate::Eq { field, value } => match view.cell(field, r) {
+                    Some(CellValue::Float64(f)) => value.parse() == Ok(*f),
+                    _ => view.text(field, r).is_some_and(|s| s == value.as_str()),
+                },
+                Predicate::NumCmp { field, op, value } => {
+                    match view.cell(field, r).and_then(cell_number) {
+                        Some(CellValue::Int64(v)) => cmp_matches(op, &v, value),
+                        Some(CellValue::Float64(v)) => cmp_matches(op, &v, &(*value as f64)),
+                        _ => false,
+                    }
+                }
+                Predicate::FloatCmp { field, op, value } => {
+                    match view.cell(field, r).and_then(cell_number) {
+                        Some(CellValue::Int64(v)) => cmp_matches(op, &(v as f64), value),
+                        Some(CellValue::Float64(v)) => cmp_matches(op, &v, value),
+                        _ => false,
+                    }
+                }
+                Predicate::Contains { field, substring } => view
+                    .text(field, r)
+                    .is_some_and(|s| memmem::find(s.as_bytes(), substring.as_bytes()).is_some()),
+                // Always compiled by `new`.
+                Predicate::Regex { .. } | Predicate::Cidr { .. } => false,
+            },
+        }
+    }
+}
+
+/// Parses `a.b.c.d/len` into `(network, mask)`.
+pub(crate) fn parse_ipv4_cidr(cidr: &str) -> Result<(u32, u32), SegmentError> {
+    let (ip_s, pref_s) = cidr
+        .split_once('/')
+        .ok_or_else(|| SegmentError::Invalid("invalid CIDR".into()))?;
+    let ip: Ipv4Addr = ip_s
+        .parse()
+        .map_err(|_| SegmentError::Invalid("invalid CIDR IP".into()))?;
+    let prefix: u32 = pref_s
+        .parse()
+        .map_err(|_| SegmentError::Invalid("invalid CIDR prefix".into()))?;
+    if prefix > 32 {
+        return Err(SegmentError::Invalid(format!(
+            "invalid IPv4 CIDR prefix /{prefix} (must be 0..=32)"
+        )));
+    }
+    let mask = if prefix == 0 {
+        0
+    } else {
+        !0u32 << (32 - prefix)
+    };
+    Ok((u32::from(ip) & mask, mask))
+}
+
+/// Physical layouts understood by the typed fast-path kernels.
+const IP_COLS: &[ColumnType] = &[ColumnType::IpAddr, ColumnType::DictIpAddr];
+const INT_COLS: &[ColumnType] = &[ColumnType::Int64];
+const MSG_COLS: &[ColumnType] = &[ColumnType::TemplatedMsg];
+const ID_COLS: &[ColumnType] = &[
+    ColumnType::UuidOrStr,
+    ColumnType::RawString,
+    ColumnType::DictString,
+];
+const URI_COLS: &[ColumnType] = &[ColumnType::TemplatedMsg, ColumnType::RawString];
 
 impl Database {
     /// Parses and executes a pipe query string using fast-path vectorized kernels when possible,
@@ -364,7 +552,11 @@ impl Database {
                     return Ok((QueryOutput::Count { count: cnt }, st));
                 }
             }
-            OutputStage::TopK { k, field } if plan.filters.is_empty() && field == "client_ip" => {
+            OutputStage::TopK { k, field }
+                if plan.filters.is_empty()
+                    && field == "client_ip"
+                    && self.column_is(field, IP_COLS) =>
+            {
                 let (entries, st) = self.query_q8_topk_ip(*k)?;
                 return Ok((QueryOutput::TopK { entries }, st));
             }
@@ -405,25 +597,29 @@ impl Database {
         if filters.len() == 1 {
             match &filters[0] {
                 Predicate::Eq { field, value }
-                    if matches!(field.as_str(), "request_id" | "trace_id") =>
+                    if matches!(field.as_str(), "request_id" | "trace_id")
+                        && self.column_is(field, ID_COLS) =>
                 {
                     return Ok(Some(self.query_q1_needle(field, value, opts)?));
                 }
-                Predicate::Eq { field, value } if field == "client_ip" => {
+                Predicate::Eq { field, value }
+                    if field == "client_ip"
+                        && parse_canonical_ip(value).is_some()
+                        && self.column_is(field, IP_COLS) =>
+                {
                     return Ok(Some(self.query_q2_exact_ip(value, opts)?));
                 }
-                Predicate::Contains { field, substring } if field == "msg" => {
+                Predicate::Contains { field, substring }
+                    if field == "msg" && self.column_is(field, MSG_COLS) =>
+                {
                     return Ok(Some(
                         self.query_msg_substrings(&[substring.as_str()], opts)?,
                     ));
                 }
-                Predicate::Regex { field, pattern } if field == "uri" => {
-                    let pfx = extract_anchored_prefix(pattern);
-                    return Ok(Some(self.query_q6_uri_regex(
-                        pattern,
-                        pfx.as_deref(),
-                        opts,
-                    )?));
+                Predicate::Regex { field, pattern }
+                    if field == "uri" && self.column_is(field, URI_COLS) =>
+                {
+                    return Ok(Some(self.query_q6_uri_regex(pattern, None, opts)?));
                 }
                 _ => {}
             }
@@ -443,6 +639,7 @@ impl Database {
             ) = (&filters[0], &filters[1])
                 && f1 == "msg"
                 && f2 == "msg"
+                && self.column_is("msg", MSG_COLS)
             {
                 return Ok(Some(
                     self.query_msg_substrings(&[s1.as_str(), s2.as_str()], opts)?,
@@ -461,7 +658,10 @@ impl Database {
                     }
                 }
             }
-            if let (Some(ml), Some(ms)) = (min_lat, min_st) {
+            if let (Some(ml), Some(ms)) = (min_lat, min_st)
+                && self.column_is("latency_ms", INT_COLS)
+                && self.column_is("status", INT_COLS)
+            {
                 return Ok(Some(self.query_q7_numeric_range(ml, ms, opts)?));
             }
         }
@@ -487,7 +687,9 @@ impl Database {
                     _ => {}
                 }
             }
-            if let (Some(s), Some(e), Some(c)) = (start_ns, end_ns, cidr) {
+            if let (Some(s), Some(e), Some(c)) = (start_ns, end_ns, cidr)
+                && self.column_is("client_ip", IP_COLS)
+            {
                 return Ok(Some(self.query_q3_cidr_window(c, s, e, opts)?));
             }
         }
@@ -527,6 +729,8 @@ impl Database {
             }
             if let (Some(st), Some(s), Some(e), Some(ml), Some(ms)) =
                 (stream, start_ns, end_ns, min_lat, msg_sub)
+                && self.column_is("latency_ms", INT_COLS)
+                && self.column_is("msg", MSG_COLS)
             {
                 return Ok(Some(self.query_q10_multi_field(st, s, e, ml, ms, opts)?));
             }
@@ -546,250 +750,147 @@ impl Database {
         let mut hist_map: BTreeMap<i64, u64> = BTreeMap::new();
         let mut out_rows: Vec<serde_json::Value> = Vec::new();
 
-        // Pre-compile regexes & CIDRs
-        let mut compiled_re: Vec<Option<BytesRegex>> = Vec::with_capacity(plan.filters.len());
-        let mut compiled_cidr: Vec<Option<(u32, u32)>> = Vec::with_capacity(plan.filters.len());
-        for p in &plan.filters {
-            match p {
-                Predicate::Regex { pattern, .. } => {
-                    let re = BytesRegex::new(pattern)
-                        .map_err(|e| SegmentError::Invalid(format!("regex: {e}")))?;
-                    compiled_re.push(Some(re));
-                    compiled_cidr.push(None);
-                }
-                Predicate::Cidr { cidr, .. } => {
-                    let (ip_s, pref_s) = cidr
-                        .split_once('/')
-                        .ok_or_else(|| SegmentError::Invalid("invalid CIDR".into()))?;
-                    let ip: Ipv4Addr = ip_s
-                        .parse()
-                        .map_err(|_| SegmentError::Invalid("invalid CIDR IP".into()))?;
-                    let pref: u32 = pref_s
-                        .parse()
-                        .map_err(|_| SegmentError::Invalid("invalid CIDR prefix".into()))?;
-                    if pref > 32 {
-                        return Err(SegmentError::Invalid(format!(
-                            "invalid IPv4 CIDR prefix /{pref} (must be 0..=32)"
-                        )));
+        let compiled = plan
+            .filters
+            .iter()
+            .map(Compiled::new)
+            .collect::<Result<Vec<_>, _>>()?;
+        let row_limit = match plan.stage {
+            OutputStage::Rows { limit: 0 } => {
+                return Ok((QueryOutput::Rows { rows: Vec::new() }, stats));
+            }
+            OutputStage::Rows { limit } => limit,
+            _ => usize::MAX,
+        };
+
+        let mut blocks: Vec<(usize, usize)> = self
+            .segments
+            .iter()
+            .enumerate()
+            .flat_map(|(s, seg)| (0..seg.manifest.blocks.len()).map(move |b| (s, b)))
+            .collect();
+        // Time-ordered rows are ranked by a key whose ascending order is the requested one.
+        let newest_first = opts.row_order == RowOrder::NewestFirst;
+        let time_ordered =
+            opts.row_order != RowOrder::Storage && matches!(plan.stage, OutputStage::Rows { .. });
+        let rank = |ts: i64| if newest_first { !ts } else { ts };
+        let block_rank = |s: usize, b: usize| {
+            let m = &self.segments[s].manifest.blocks[b];
+            rank(if newest_first {
+                m.max_ts_ns
+            } else {
+                m.min_ts_ns
+            })
+        };
+        if time_ordered {
+            blocks.sort_by_key(|&(s, b)| block_rank(s, b));
+        }
+        // Best candidates so far, trimmed to `row_limit` whenever they reach twice that size.
+        // Once trimmed, only rows ranked before `cutoff` can still make it.
+        let mut ranked: Vec<(i64, serde_json::Value)> = Vec::new();
+        let mut cutoff: Option<i64> = None;
+
+        stats.blocks_total = blocks.len() as u64;
+        'blocks: for (s_idx, b_idx) in blocks {
+            let seg = &self.segments[s_idx];
+            let blk_meta = &seg.manifest.blocks[b_idx];
+            if cutoff.is_some_and(|c| block_rank(s_idx, b_idx) >= c) {
+                break;
+            }
+
+            // Basic ts & stream pruning even in general path
+            if opts.enable_zone_maps {
+                let mut pruned = false;
+                for p in &plan.filters {
+                    match p {
+                        Predicate::TsCmp {
+                            op: CmpOp::Gte,
+                            ts_ns,
+                        } if blk_meta.max_ts_ns < *ts_ns => pruned = true,
+                        Predicate::TsCmp {
+                            op: CmpOp::Gt,
+                            ts_ns,
+                        } if blk_meta.max_ts_ns <= *ts_ns => pruned = true,
+                        Predicate::TsCmp {
+                            op: CmpOp::Lt,
+                            ts_ns,
+                        } if blk_meta.min_ts_ns >= *ts_ns => pruned = true,
+                        Predicate::TsCmp {
+                            op: CmpOp::Lte,
+                            ts_ns,
+                        } if blk_meta.min_ts_ns > *ts_ns => pruned = true,
+                        Predicate::Eq { field, value } if field == "stream" => {
+                            match seg.stream_index.get(value) {
+                                Some(&sid) if !blk_meta.stream_ids_present.contains(&sid) => {
+                                    pruned = true
+                                }
+                                None => pruned = true,
+                                _ => {}
+                            }
+                        }
+                        _ => {}
                     }
-                    let mask = if pref == 0 { 0 } else { !0u32 << (32 - pref) };
-                    compiled_re.push(None);
-                    compiled_cidr.push(Some((u32::from(ip) & mask, mask)));
+                    if pruned {
+                        break;
+                    }
                 }
-                _ => {
-                    compiled_re.push(None);
-                    compiled_cidr.push(None);
+                if pruned {
+                    continue;
+                }
+            }
+
+            stats.blocks_scanned += 1;
+            let blk = seg.read_block(b_idx)?;
+            let view = BlockView::new(&blk);
+
+            for r in 0..blk.ts.len() {
+                if cutoff.is_some_and(|c| rank(blk.ts[r]) >= c)
+                    || !compiled.iter().all(|p| p.matches(&view, r))
+                {
+                    continue;
+                }
+
+                match &plan.stage {
+                    OutputStage::Count => count += 1,
+                    OutputStage::TopK { field, .. } => {
+                        if let Some(key) = view.text(field, r) {
+                            *topk_map.entry(key.into_owned()).or_insert(0) += 1;
+                        }
+                    }
+                    OutputStage::Histogram { bucket_secs } => {
+                        let b_ns = bucket_secs.checked_mul(1_000_000_000).ok_or_else(|| {
+                            SegmentError::Invalid("histogram bucket_secs overflow".into())
+                        })?;
+                        if b_ns <= 0 {
+                            return Err(SegmentError::Invalid(
+                                "histogram bucket_secs must be positive".into(),
+                            ));
+                        }
+                        let b_sec = (blk.ts[r].div_euclid(b_ns)) * *bucket_secs;
+                        *hist_map.entry(b_sec).or_insert(0) += 1;
+                        count += 1;
+                    }
+                    OutputStage::Rows { .. } if time_ordered => {
+                        ranked.push((rank(blk.ts[r]), view.row_json(r)));
+                        if ranked.len() >= row_limit.saturating_mul(2) {
+                            ranked.sort_by_key(|(k, _)| *k);
+                            ranked.truncate(row_limit);
+                            cutoff = ranked.last().map(|(k, _)| *k);
+                        }
+                    }
+                    OutputStage::Rows { .. } => {
+                        out_rows.push(view.row_json(r));
+                        if out_rows.len() >= row_limit {
+                            break 'blocks;
+                        }
+                    }
                 }
             }
         }
-
-        let row_limit = match plan.stage {
-            OutputStage::Rows { limit } => Some(limit),
-            _ => None,
-        };
-
-        'seg_loop: for seg in &self.segments {
-            for b_idx in 0..seg.manifest.blocks.len() {
-                stats.blocks_total += 1;
-                let blk_meta = &seg.manifest.blocks[b_idx];
-
-                // Basic ts & stream pruning even in general path
-                if opts.enable_zone_maps {
-                    let mut pruned = false;
-                    for p in &plan.filters {
-                        match p {
-                            Predicate::TsCmp {
-                                op: CmpOp::Gte,
-                                ts_ns,
-                            } if blk_meta.max_ts_ns < *ts_ns => pruned = true,
-                            Predicate::TsCmp {
-                                op: CmpOp::Gt,
-                                ts_ns,
-                            } if blk_meta.max_ts_ns <= *ts_ns => pruned = true,
-                            Predicate::TsCmp {
-                                op: CmpOp::Lt,
-                                ts_ns,
-                            } if blk_meta.min_ts_ns >= *ts_ns => pruned = true,
-                            Predicate::TsCmp {
-                                op: CmpOp::Lte,
-                                ts_ns,
-                            } if blk_meta.min_ts_ns > *ts_ns => pruned = true,
-                            Predicate::Eq { field, value } if field == "stream" => {
-                                match seg.stream_index.get(value) {
-                                    Some(&sid) if !blk_meta.stream_ids_present.contains(&sid) => {
-                                        pruned = true
-                                    }
-                                    None => pruned = true,
-                                    _ => {}
-                                }
-                            }
-                            _ => {}
-                        }
-                        if pruned {
-                            break;
-                        }
-                    }
-                    if pruned {
-                        continue;
-                    }
-                }
-
-                stats.blocks_scanned += 1;
-                let blk = seg.read_block(b_idx)?;
-                let col_lookup: HashMap<&str, usize> = blk
-                    .columns
-                    .iter()
-                    .enumerate()
-                    .map(|(i, (n, _))| (n.as_str(), i))
-                    .collect();
-
-                for r in 0..blk.ts.len() {
-                    let mut matched = true;
-                    for (p_idx, p) in plan.filters.iter().enumerate() {
-                        let ok = match p {
-                            Predicate::TsCmp { op, ts_ns } => match op {
-                                CmpOp::Eq => blk.ts[r] == *ts_ns,
-                                CmpOp::Gt => blk.ts[r] > *ts_ns,
-                                CmpOp::Gte => blk.ts[r] >= *ts_ns,
-                                CmpOp::Lt => blk.ts[r] < *ts_ns,
-                                CmpOp::Lte => blk.ts[r] <= *ts_ns,
-                            },
-                            Predicate::Eq { field, value } => match field.as_str() {
-                                "stream" => blk.streams[r] == *value,
-                                "severity" => blk.severities[r] == value.as_str(),
-                                f => col_lookup
-                                    .get(f)
-                                    .map(|&ci| blk.columns[ci].1[r].to_lossless_string() == *value)
-                                    .unwrap_or(false),
-                            },
-                            Predicate::NumCmp { field, op, value } => col_lookup
-                                .get(field.as_str())
-                                .and_then(|&ci| match blk.columns[ci].1[r] {
-                                    CellValue::Int64(v) => Some(v),
-                                    _ => None,
-                                })
-                                .map(|v| match op {
-                                    CmpOp::Eq => v == *value,
-                                    CmpOp::Gt => v > *value,
-                                    CmpOp::Gte => v >= *value,
-                                    CmpOp::Lt => v < *value,
-                                    CmpOp::Lte => v <= *value,
-                                })
-                                .unwrap_or(false),
-                            Predicate::Contains { field, substring } => {
-                                let s = match field.as_str() {
-                                    "stream" => blk.streams[r].clone(),
-                                    f => col_lookup
-                                        .get(f)
-                                        .map(|&ci| blk.columns[ci].1[r].to_lossless_string())
-                                        .unwrap_or_default(),
-                                };
-                                memmem::find(s.as_bytes(), substring.as_bytes()).is_some()
-                            }
-                            Predicate::Regex { field, .. } => {
-                                let re = compiled_re[p_idx].as_ref().unwrap();
-                                col_lookup
-                                    .get(field.as_str())
-                                    .map(|&ci| {
-                                        let s = blk.columns[ci].1[r].to_lossless_string();
-                                        re.is_match(s.as_bytes())
-                                    })
-                                    .unwrap_or(false)
-                            }
-                            Predicate::Cidr { field, .. } => {
-                                let (net, mask) = compiled_cidr[p_idx].unwrap();
-                                col_lookup
-                                    .get(field.as_str())
-                                    .and_then(|&ci| {
-                                        blk.columns[ci].1[r]
-                                            .to_lossless_string()
-                                            .parse::<Ipv4Addr>()
-                                            .ok()
-                                    })
-                                    .map(|ip| (u32::from(ip) & mask) == net)
-                                    .unwrap_or(false)
-                            }
-                        };
-                        if !ok {
-                            matched = false;
-                            break;
-                        }
-                    }
-
-                    if !matched {
-                        continue;
-                    }
-
-                    match &plan.stage {
-                        OutputStage::Count => count += 1,
-                        OutputStage::TopK { field, .. } => {
-                            let key = match field.as_str() {
-                                "stream" => blk.streams[r].clone(),
-                                "severity" => blk.severities[r].to_string(),
-                                f => col_lookup
-                                    .get(f)
-                                    .map(|&ci| blk.columns[ci].1[r].to_lossless_string())
-                                    .unwrap_or_default(),
-                            };
-                            *topk_map.entry(key).or_insert(0) += 1;
-                        }
-                        OutputStage::Histogram { bucket_secs } => {
-                            let b_ns = bucket_secs.checked_mul(1_000_000_000).ok_or_else(|| {
-                                SegmentError::Invalid("histogram bucket_secs overflow".into())
-                            })?;
-                            if b_ns <= 0 {
-                                return Err(SegmentError::Invalid(
-                                    "histogram bucket_secs must be positive".into(),
-                                ));
-                            }
-                            let b_sec = (blk.ts[r].div_euclid(b_ns)) * *bucket_secs;
-                            *hist_map.entry(b_sec).or_insert(0) += 1;
-                            count += 1;
-                        }
-                        OutputStage::Rows { .. } => {
-                            let mut obj = serde_json::Map::new();
-                            obj.insert(
-                                "ts".into(),
-                                serde_json::Value::from(format_rfc3339_ns(blk.ts[r])),
-                            );
-                            obj.insert(
-                                "stream".into(),
-                                serde_json::Value::from(blk.streams[r].clone()),
-                            );
-                            obj.insert(
-                                "severity".into(),
-                                serde_json::Value::from(blk.severities[r]),
-                            );
-                            for (name, vals) in &blk.columns {
-                                match &vals[r] {
-                                    CellValue::Null => {}
-                                    CellValue::Int64(v) => {
-                                        obj.insert(name.clone(), serde_json::Value::from(*v));
-                                    }
-                                    CellValue::Float64(v) => {
-                                        obj.insert(name.clone(), serde_json::Value::from(*v));
-                                    }
-                                    CellValue::Bool(v) => {
-                                        obj.insert(name.clone(), serde_json::Value::from(*v));
-                                    }
-                                    CellValue::Str(s) => {
-                                        obj.insert(
-                                            name.clone(),
-                                            serde_json::Value::from(s.clone()),
-                                        );
-                                    }
-                                }
-                            }
-                            out_rows.push(serde_json::Value::Object(obj));
-                            if let Some(lim) = row_limit
-                                && out_rows.len() >= lim
-                            {
-                                break 'seg_loop;
-                            }
-                        }
-                    }
-                }
-            }
+        if time_ordered {
+            ranked.sort_by_key(|(k, _)| *k);
+            ranked.truncate(row_limit);
+            out_rows = ranked.into_iter().map(|(_, row)| row).collect();
         }
 
         let output = match &plan.stage {
@@ -820,6 +921,13 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_pipeline_ignores_quoted_pipes() {
+        let parts = split_pipeline(r#"msg~"a \"| b" | count"#).unwrap();
+        assert_eq!(parts, [r#"msg~"a \"| b" "#, " count"]);
+        assert!(split_pipeline(r#"msg~"a"#).is_err());
+    }
 
     #[test]
     fn parse_canonical_queries() {

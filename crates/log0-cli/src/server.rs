@@ -16,12 +16,14 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use log0_core::fast_json::parse_log_line_auto;
-use log0_core::time::parse_rfc3339_ns;
+use log0_core::fast_json::{cell_to_ts_ns, parse_log_line_auto};
+use log0_core::ql::CmpOp;
+use log0_core::time::{epoch_f64_to_ns, epoch_to_ns, parse_rfc3339_ns};
 use log0_core::types::severity_to_u8;
 use log0_core::{
-    CellValue, CompressionCodec, Database, IngestConfig, QueryOptions, QueryOutput, SegmentBuilder,
-    SegmentReader, compact_segments,
+    CellValue, CompressionCodec, Database, IngestConfig, OutputStage, Predicate, QueryOptions,
+    QueryOutput, QueryPlan, RowOrder, SegmentBuilder, SegmentReader, compact_segments,
+    count_compactable, parse_query,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -132,12 +134,27 @@ fn flush_builder(
     db: &Arc<RwLock<Database>>,
     metrics: &Arc<Metrics>,
 ) -> Result<usize, String> {
+    let res = write_segment(builder, db_dir, seg_idx, db, metrics);
+    if res.is_err() {
+        metrics.flush_errors.fetch_add(1, Ordering::Relaxed);
+    }
+    res
+}
+
+fn write_segment(
+    builder: SegmentBuilder,
+    db_dir: &Path,
+    seg_idx: &mut usize,
+    db: &Arc<RwLock<Database>>,
+    metrics: &Arc<Metrics>,
+) -> Result<usize, String> {
     let nrows = builder.len();
     if nrows == 0 {
         return Ok(0);
     }
-    let idx = *seg_idx;
-    *seg_idx += 1;
+    // Another process (e.g. `log0 ingest`) may have added segments since the last flush.
+    let idx = (*seg_idx).max(next_seg_index(db_dir));
+    *seg_idx = idx + 1;
     let tmp_dir = db_dir.join(format!("tmp_seg_{idx:06}"));
     let final_dir = db_dir.join(format!("seg_{idx:06}"));
 
@@ -252,7 +269,6 @@ async fn run_flusher(
                             if let Err(e) =
                                 flush_builder(to_flush, &db_dir, &mut seg_idx, &db, &metrics)
                             {
-                                metrics.flush_errors.fetch_add(1, Ordering::Relaxed);
                                 let _ = reply.send(Err(format!("pre-compact flush failed: {e}")));
                                 continue;
                             }
@@ -291,8 +307,11 @@ async fn run_flusher(
                 }
             }
             _ = compact_ticker.tick(), if compact_enabled => {
-                let seg_count = db.read().map(|d| d.segments.len()).unwrap_or(0);
-                if seg_count >= compact_min_segments {
+                let small = db
+                    .read()
+                    .map(|d| count_compactable(&d, compact_target_rows))
+                    .unwrap_or(0);
+                if small >= compact_min_segments.max(2) {
                     if let Err(e) = run_compaction_and_reload(
                         &db_dir,
                         &db,
@@ -301,6 +320,7 @@ async fn run_flusher(
                         codec,
                         zstd_level,
                     ) {
+                        metrics.compact_errors.fetch_add(1, Ordering::Relaxed);
                         eprintln!("[log0 serve] auto-compact error: {e}");
                     } else {
                         seg_idx = next_seg_index(&db_dir);
@@ -598,21 +618,6 @@ async fn openobserve_multi_handler(
     ))
 }
 
-fn parse_openobserve_ts(val: &Value) -> Option<i64> {
-    if let Some(n) = val.as_i64() {
-        if n > 1_000_000_000_000_000_000 {
-            return Some(n); // ns
-        } else if n > 1_000_000_000_000_000 {
-            return Some(n.saturating_mul(1_000)); // us (OpenObserve default)
-        } else if n > 1_000_000_000_000 {
-            return Some(n.saturating_mul(1_000_000)); // ms
-        } else {
-            return Some(n.saturating_mul(1_000_000_000)); // s
-        }
-    }
-    val.as_str().and_then(parse_rfc3339_ns)
-}
-
 fn openobserve_value_to_row(
     val: Value,
     default_stream: &str,
@@ -626,7 +631,7 @@ fn openobserve_value_to_row(
         .get("_timestamp")
         .or_else(|| map.get("@timestamp"))
         .or_else(|| map.get("ts"))
-        .and_then(parse_openobserve_ts)
+        .and_then(|v| cell_to_ts_ns(&CellValue::from_json(v.clone())))
         .unwrap_or_else(now_ns);
     // Enforce URL path-scoped stream and org (prevent body fields from spoofing tenant/stream).
     let stream = default_stream.to_string();
@@ -651,22 +656,7 @@ fn openobserve_value_to_row(
         } else {
             k
         };
-        let cell = match v {
-            Value::Null => CellValue::Null,
-            Value::Bool(b) => CellValue::Bool(b),
-            Value::Number(n) => {
-                if let Some(i) = n.as_i64() {
-                    CellValue::Int64(i)
-                } else if let Some(f) = n.as_f64() {
-                    CellValue::Float64(f)
-                } else {
-                    CellValue::Str(n.to_string())
-                }
-            }
-            Value::String(s) => CellValue::Str(s),
-            other => CellValue::Str(other.to_string()),
-        };
-        fields.push((key, cell));
+        fields.push((key, CellValue::from_json(v)));
     }
     Ok(IngestRow {
         ts_ns,
@@ -694,6 +684,20 @@ async fn openobserve_otlp_alias(
     otlp_logs_handler(state, headers, body).await
 }
 
+/// Returns the action of an Elasticsearch bulk metadata line such as `{"index": {...}}`.
+fn bulk_action(line: &str) -> Option<&'static str> {
+    let key = line.strip_prefix('{')?.trim_start().strip_prefix('"')?;
+    let (name, rest) = key.split_once('"')?;
+    let action = ["index", "create", "update", "delete"]
+        .into_iter()
+        .find(|a| *a == name)?;
+    rest.trim_start()
+        .strip_prefix(':')?
+        .trim_start()
+        .starts_with('{')
+        .then_some(action)
+}
+
 /// Elasticsearch / OpenSearch Bulk API shim (`POST /_bulk`) for Filebeat, Logstash, Vector.
 async fn elastic_bulk_handler(
     State(state): State<Arc<AppState>>,
@@ -713,15 +717,17 @@ async fn elastic_bulk_handler(
         let mut doc_lines = Vec::with_capacity(lines.len() / 2 + 1);
         let mut i = 0;
         while i < lines.len() {
-            let line = lines[i];
-            if (line.starts_with(r#"{"index""#) || line.starts_with(r#"{"create""#))
-                && i + 1 < lines.len()
-            {
-                doc_lines.push(lines[i + 1]);
-                i += 2;
-            } else {
-                doc_lines.push(line);
-                i += 1;
+            match bulk_action(lines[i]) {
+                Some("delete") => i += 1,
+                Some("update") => return Err("_bulk update is not supported".into()),
+                Some(_) if i + 1 < lines.len() => {
+                    doc_lines.push(lines[i + 1]);
+                    i += 2;
+                }
+                _ => {
+                    doc_lines.push(lines[i]);
+                    i += 1;
+                }
             }
         }
         doc_lines
@@ -771,7 +777,15 @@ struct LokiPushRequest {
 #[derive(Deserialize)]
 struct LokiStream {
     stream: std::collections::BTreeMap<String, String>,
-    values: Vec<[String; 2]>,
+    values: Vec<LokiEntry>,
+}
+
+/// `[ts, line]` or `[ts, line, {structured metadata}]`.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum LokiEntry {
+    WithMetadata(String, String, serde_json::Map<String, Value>),
+    Plain(String, String),
 }
 
 /// Loki-compatible push API (`/loki/api/v1/push`) for Vector, Alloy, Promtail, Fluent Bit.
@@ -797,15 +811,24 @@ async fn loki_push_handler(
         let default_sev = s
             .stream
             .get("level")
-            .map(|l| severity_to_u8(&l.to_ascii_lowercase()))
+            .map(|l| severity_to_u8(l))
             .unwrap_or_else(|| severity_to_u8("info"));
 
-        for [ts_str, line] in s.values {
+        for entry in s.values {
+            let (ts_str, line, metadata) = match entry {
+                LokiEntry::WithMetadata(ts, line, meta) => (ts, line, meta),
+                LokiEntry::Plain(ts, line) => (ts, line, serde_json::Map::new()),
+            };
             let ts_ns = ts_str.parse::<i64>().unwrap_or_else(|_| now_ns());
             let mut fields = Vec::with_capacity(s.stream.len() + 1);
             for (k, v) in &s.stream {
                 fields.push((k.clone(), CellValue::Str(v.clone())));
             }
+            fields.extend(
+                metadata
+                    .into_iter()
+                    .map(|(k, v)| (k, CellValue::from_json(v))),
+            );
             fields.push(("msg".to_string(), CellValue::Str(line)));
             rows.push(IngestRow {
                 ts_ns,
@@ -832,6 +855,45 @@ async fn loki_push_handler(
         .ingested_bytes
         .fetch_add(byte_len, Ordering::Relaxed);
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Converts an OTLP `AnyValue` into a cell; arrays, maps, and bytes are kept as JSON text.
+fn otlp_any_value(v: &Value) -> CellValue {
+    let Some((kind, inner)) = v.as_object().and_then(|m| m.iter().next()) else {
+        return CellValue::Null;
+    };
+    match kind.as_str() {
+        // 64-bit integers are strings in the OTLP JSON encoding.
+        "intValue" => inner
+            .as_str()
+            .and_then(|s| s.parse().ok())
+            .map_or_else(|| CellValue::from_json(inner.clone()), CellValue::Int64),
+        _ => CellValue::from_json(inner.clone()),
+    }
+}
+
+/// Reads an OTLP nanosecond timestamp, where 0 means "unknown".
+fn otlp_time_ns(rec: &Value, key: &str) -> Option<i64> {
+    let v = rec.get(key)?;
+    v.as_str()
+        .and_then(|s| s.parse::<i64>().ok())
+        .or_else(|| v.as_i64())
+        .filter(|&ns| ns > 0)
+}
+
+/// Severity from `severityText`, else from the `severityNumber` ranges of the OTLP spec.
+fn otlp_severity(rec: &Value) -> u8 {
+    let from_text = rec
+        .get("severityText")
+        .and_then(Value::as_str)
+        .map_or(0, severity_to_u8);
+    if from_text != 0 {
+        return from_text;
+    }
+    match rec.get("severityNumber").and_then(Value::as_u64) {
+        Some(n @ 1..=24) => ((n - 1) / 4 + 1) as u8,
+        _ => severity_to_u8("info"),
+    }
 }
 
 /// OTLP/HTTP JSON logs receiver (`/v1/logs`).
@@ -870,25 +932,14 @@ async fn otlp_logs_handler(
                 for sl in scope_logs {
                     if let Some(records) = sl.get("logRecords").and_then(Value::as_array) {
                         for rec in records {
-                            let ts_ns = rec
-                                .get("timeUnixNano")
-                                .and_then(|v| {
-                                    v.as_str()
-                                        .and_then(|s| s.parse::<i64>().ok())
-                                        .or_else(|| v.as_i64())
-                                })
+                            let ts_ns = otlp_time_ns(rec, "timeUnixNano")
+                                .or_else(|| otlp_time_ns(rec, "observedTimeUnixNano"))
                                 .unwrap_or_else(now_ns);
-                            let sev = rec
-                                .get("severityText")
-                                .and_then(Value::as_str)
-                                .map(|s| severity_to_u8(&s.to_ascii_lowercase()))
-                                .unwrap_or_else(|| severity_to_u8("info"));
+                            let sev = otlp_severity(rec);
                             let msg = rec
                                 .get("body")
-                                .and_then(|b| b.get("stringValue"))
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_string();
+                                .map(|b| otlp_any_value(b).to_lossless_string())
+                                .unwrap_or_default();
 
                             let mut fields = vec![("msg".to_string(), CellValue::Str(msg))];
                             if let Some(tid) = rec.get("traceId").and_then(Value::as_str)
@@ -901,23 +952,7 @@ async fn otlp_logs_handler(
                                     if let (Some(k), Some(vobj)) =
                                         (a.get("key").and_then(Value::as_str), a.get("value"))
                                     {
-                                        if let Some(sv) =
-                                            vobj.get("stringValue").and_then(Value::as_str)
-                                        {
-                                            fields.push((k.into(), CellValue::Str(sv.into())));
-                                        } else if let Some(iv) =
-                                            vobj.get("intValue").and_then(|x| {
-                                                x.as_i64().or_else(|| {
-                                                    x.as_str().and_then(|s| s.parse().ok())
-                                                })
-                                            })
-                                        {
-                                            fields.push((k.into(), CellValue::Int64(iv)));
-                                        } else if let Some(bv) =
-                                            vobj.get("boolValue").and_then(Value::as_bool)
-                                        {
-                                            fields.push((k.into(), CellValue::Bool(bv)));
-                                        }
+                                        fields.push((k.into(), otlp_any_value(vobj)));
                                     }
                                 }
                             }
@@ -1224,75 +1259,162 @@ struct LokiRangeParams {
     start: Option<String>,
     end: Option<String>,
     limit: Option<usize>,
+    direction: Option<String>,
 }
 
-/// Translates basic Grafana LogQL (`{stream="x", severity="error"} |= "timeout"`) into a `log0` pipe query.
-fn translate_logql_to_log0(
-    logql: &str,
-    start: Option<&str>,
-    end: Option<&str>,
-    limit: usize,
-) -> String {
-    let mut filters = Vec::new();
-    let trimmed = logql.trim();
-    if trimmed.starts_with('{')
-        && let Some(close) = trimmed.find('}')
-    {
-        let selector = &trimmed[1..close];
-        for part in selector.split(',') {
-            let p = part.trim();
-            if p.is_empty() {
-                continue;
-            }
-            if let Some((k, v)) = p.split_once('=') {
-                let key = k.trim();
-                let val = v.trim().trim_matches('"');
-                if !val.is_empty() && val != ".+" && val != ".*" {
-                    filters.push(format!("{key}=\"{val}\""));
-                }
-            }
+/// Takes a LogQL string literal (`"..."` with escapes, or a raw `` `...` ``) off the front of `s`.
+fn take_logql_string(s: &str) -> Result<(String, &str), String> {
+    let s = s.trim_start();
+    if let Some(raw) = s.strip_prefix('`') {
+        let (lit, rest) = raw.split_once('`').ok_or("unterminated LogQL string")?;
+        return Ok((lit.to_string(), rest));
+    }
+    let body = s
+        .strip_prefix('"')
+        .ok_or_else(|| format!("expected a LogQL string at: {s}"))?;
+    let mut out = String::new();
+    let mut chars = body.char_indices();
+    while let Some((i, ch)) = chars.next() {
+        match ch {
+            '"' => return Ok((out, &body[i + 1..])),
+            '\\' => match chars.next() {
+                Some((_, 'n')) => out.push('\n'),
+                Some((_, 't')) => out.push('\t'),
+                Some((_, c)) => out.push(c),
+                None => break,
+            },
+            c => out.push(c),
         }
-        let rest = trimmed[close + 1..].trim();
-        for seg in rest.split("|=") {
-            let s = seg.trim();
-            if s.starts_with('"') && s.ends_with('"') && s.len() >= 2 {
-                filters.push(format!("msg~{s}"));
-            }
-        }
-    } else if !trimmed.is_empty() && trimmed != "*" {
-        filters.push(trimmed.to_string());
     }
+    Err("unterminated LogQL string".into())
+}
 
-    if let Some(s) = start
-        && let Ok(ns) = s.parse::<i64>()
-    {
-        filters.push(format!("ts>={ns}"));
-    }
-    if let Some(e) = end
-        && let Ok(ns) = e.parse::<i64>()
-    {
-        filters.push(format!("ts<{ns}"));
-    }
-
-    let lhs = if filters.is_empty() {
-        "*".to_string()
+/// Takes a `label = "value"` or `label =~ "regex"` matcher off the front of `s`.
+/// Returns `None` as the predicate when it matches every row.
+fn take_logql_matcher(s: &str) -> Result<(Option<Predicate>, &str), String> {
+    let s = s.trim_start();
+    let end = s
+        .find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '.' | '-')))
+        .filter(|&i| i > 0)
+        .ok_or_else(|| format!("expected a LogQL label matcher at: {s}"))?;
+    let field = s[..end].to_string();
+    let rest = s[end..].trim_start();
+    if let Some(rest) = rest.strip_prefix("=~") {
+        let (re, rest) = take_logql_string(rest)?;
+        let always_set = matches!(field.as_str(), "stream" | "severity");
+        let pred = (re != ".*" && !(re == ".+" && always_set)).then(|| Predicate::Regex {
+            field,
+            pattern: format!("^(?:{re})$"),
+        });
+        Ok((pred, rest))
+    } else if let Some(rest) = rest.strip_prefix('=') {
+        let (value, rest) = take_logql_string(rest)?;
+        Ok((Some(Predicate::Eq { field, value }), rest))
     } else {
-        filters.join(" ")
+        Err(format!("unsupported LogQL operator at: {rest}"))
+    }
+}
+
+/// Translates a LogQL log query (`{stream="x", severity=~"error|warn"} |= "timeout"`) into
+/// `log0` predicates. A query not starting with `{` is read as a native `log0` filter.
+/// Anything that cannot be honored is an error: ignoring it would return wrong rows.
+fn logql_to_filters(logql: &str) -> Result<Vec<Predicate>, String> {
+    let Some(mut rest) = logql.trim().strip_prefix('{') else {
+        let head = logql.split('"').next().unwrap_or_default();
+        if head.contains(['{', '(']) {
+            return Err("LogQL metric queries are not supported".into());
+        }
+        return parse_query(logql.trim())
+            .map(|plan| plan.filters)
+            .map_err(|e| e.to_string());
     };
-    format!("{lhs} | limit {limit}")
+    let mut filters = Vec::new();
+    loop {
+        rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == ',');
+        if let Some(after) = rest.strip_prefix('}') {
+            rest = after;
+            break;
+        }
+        let (pred, after) = take_logql_matcher(rest)?;
+        filters.extend(pred);
+        rest = after;
+    }
+    loop {
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            return Ok(filters);
+        }
+        let field = "msg".to_string();
+        if let Some(after) = rest.strip_prefix("|=") {
+            let (substring, after) = take_logql_string(after)?;
+            if !substring.is_empty() {
+                filters.push(Predicate::Contains { field, substring });
+            }
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("|~") {
+            let (pattern, after) = take_logql_string(after)?;
+            if !pattern.is_empty() {
+                filters.push(Predicate::Regex { field, pattern });
+            }
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix('|') {
+            let stage = after.trim_start();
+            // Fields are already parsed at ingestion, so bare parser stages are no-ops.
+            let parser = ["json", "logfmt", "unpack"].into_iter().find_map(|p| {
+                let tail = stage.strip_prefix(p)?.trim_start();
+                (tail.is_empty() || tail.starts_with('|')).then_some(tail)
+            });
+            rest = match parser {
+                Some(tail) => tail,
+                None => {
+                    let (pred, tail) = take_logql_matcher(stage)?;
+                    filters.extend(pred);
+                    tail
+                }
+            };
+        } else {
+            return Err(format!("unsupported LogQL at: {rest}"));
+        }
+    }
+}
+
+/// Parses a Loki API time bound: Unix epoch (integer or fractional) or RFC3339.
+fn parse_loki_time(s: &str) -> Result<i64, String> {
+    s.parse::<i64>()
+        .ok()
+        .map(epoch_to_ns)
+        .or_else(|| s.parse::<f64>().ok().and_then(epoch_f64_to_ns))
+        .or_else(|| parse_rfc3339_ns(s))
+        .ok_or_else(|| format!("invalid time: {s}"))
+}
+
+fn loki_range_plan(params: &LokiRangeParams) -> Result<QueryPlan, String> {
+    let mut filters = logql_to_filters(&params.query)?;
+    for (bound, op) in [(&params.start, CmpOp::Gte), (&params.end, CmpOp::Lt)] {
+        if let Some(s) = bound {
+            let ts_ns = parse_loki_time(s)?;
+            filters.push(Predicate::TsCmp { op, ts_ns });
+        }
+    }
+    let limit = params.limit.unwrap_or(100).min(5_000);
+    Ok(QueryPlan {
+        filters,
+        stage: OutputStage::Rows { limit },
+    })
 }
 
 async fn loki_query_range_handler(
     State(state): State<Arc<AppState>>,
     Query(params): Query<LokiRangeParams>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
-    let limit = params.limit.unwrap_or(100).min(5_000);
-    let log0_q = translate_logql_to_log0(
-        &params.query,
-        params.start.as_deref(),
-        params.end.as_deref(),
-        limit,
-    );
+    let plan = loki_range_plan(&params).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let opts = QueryOptions {
+        row_order: match params.direction.as_deref() {
+            Some(d) if d.eq_ignore_ascii_case("forward") => RowOrder::OldestFirst,
+            _ => RowOrder::NewestFirst,
+        },
+        ..QueryOptions::default()
+    };
     let db = state.db.clone();
     let metrics = state.metrics.clone();
 
@@ -1302,12 +1424,16 @@ async fn loki_query_range_handler(
                 .read()
                 .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "db lock poisoned".into()))?;
             let (output, stats) = guard
-                .execute_query(&log0_q, QueryOptions::default())
+                .execute_plan(&plan, opts)
                 .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
             metrics.queries_total.fetch_add(1, Ordering::Relaxed);
             metrics
                 .blocks_scanned
                 .fetch_add(stats.blocks_scanned, Ordering::Relaxed);
+            metrics.blocks_pruned.fetch_add(
+                stats.blocks_total.saturating_sub(stats.blocks_scanned),
+                Ordering::Relaxed,
+            );
 
             let mut grouped: BTreeMap<String, Vec<[String; 2]>> = BTreeMap::new();
             if let QueryOutput::Rows { rows } = output {
@@ -1408,30 +1534,38 @@ pub fn run_serve(cfg: ServeConfig) -> Result<(), Box<dyn std::error::Error>> {
             cfg.compact_target_rows,
         ));
 
+        let mut syslog_task = None;
         if let Some(udp_addr) = cfg.syslog_udp {
             let sock = UdpSocket::bind(&udp_addr).await?;
             let udp_tx = tx.clone();
             let udp_metrics = metrics.clone();
             println!("[log0 serve] syslog UDP listening on {udp_addr}");
-            tokio::spawn(async move {
+            syslog_task = Some(tokio::spawn(async move {
                 let mut buf = vec![0u8; 65_535];
-                while let Ok((n, _peer)) = sock.recv_from(&mut buf).await {
-                    if let Ok(text) = std::str::from_utf8(&buf[..n]) {
-                        let rows: Vec<IngestRow> = text
-                            .lines()
-                            .filter(|l| !l.trim().is_empty())
-                            .map(parse_syslog_line)
-                            .collect();
-                        let cnt = rows.len() as u64;
-                        if cnt > 0 && udp_tx.send(FlusherMsg::Batch(rows)).await.is_ok() {
-                            udp_metrics.ingested_rows.fetch_add(cnt, Ordering::Relaxed);
-                            udp_metrics
-                                .ingested_bytes
-                                .fetch_add(n as u64, Ordering::Relaxed);
+                loop {
+                    let n = match sock.recv_from(&mut buf).await {
+                        Ok((n, _peer)) => n,
+                        Err(e) => {
+                            eprintln!("[log0 serve] syslog UDP receive error: {e}");
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                            continue;
                         }
+                    };
+                    let text = String::from_utf8_lossy(&buf[..n]);
+                    let rows: Vec<IngestRow> = text
+                        .lines()
+                        .filter(|l| !l.trim().is_empty())
+                        .map(parse_syslog_line)
+                        .collect();
+                    let cnt = rows.len() as u64;
+                    if cnt > 0 && udp_tx.send(FlusherMsg::Batch(rows)).await.is_ok() {
+                        udp_metrics.ingested_rows.fetch_add(cnt, Ordering::Relaxed);
+                        udp_metrics
+                            .ingested_bytes
+                            .fetch_add(n as u64, Ordering::Relaxed);
                     }
                 }
-            });
+            }));
         }
 
         let mut peers = Vec::new();
@@ -1500,6 +1634,11 @@ pub fn run_serve(cfg: ServeConfig) -> Result<(), Box<dyn std::error::Error>> {
             .with_graceful_shutdown(shutdown_signal())
             .await?;
 
+        // The flusher writes its last segment once every sender is gone, syslog's included.
+        if let Some(task) = syslog_task {
+            task.abort();
+            let _ = task.await;
+        }
         drop(tx);
         let _ = flusher_handle.await;
         Ok::<(), Box<dyn std::error::Error>>(())
@@ -1546,6 +1685,87 @@ mod tests {
         headers.insert(header::CONTENT_ENCODING, "gzip".parse().unwrap());
         let err = decode_http_body(&headers, Bytes::from(gz)).unwrap_err();
         assert_eq!(err.0, StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    fn eq(field: &str, value: &str) -> Predicate {
+        Predicate::Eq {
+            field: field.into(),
+            value: value.into(),
+        }
+    }
+
+    #[test]
+    fn logql_is_translated_or_rejected_but_never_ignored() {
+        assert_eq!(logql_to_filters(r#"{stream=~".+"}"#).unwrap(), []);
+        assert_eq!(
+            logql_to_filters(r#"{app="a,b}c", stream = "x"} |= `up "s"` |= "" | json"#).unwrap(),
+            [
+                eq("app", "a,b}c"),
+                eq("stream", "x"),
+                Predicate::Contains {
+                    field: "msg".into(),
+                    substring: r#"up "s""#.into(),
+                },
+            ]
+        );
+        assert_eq!(
+            logql_to_filters(r#"{severity=~"error|warn"} |~ "\\d+ms" | level="x""#).unwrap(),
+            [
+                Predicate::Regex {
+                    field: "severity".into(),
+                    pattern: "^(?:error|warn)$".into(),
+                },
+                Predicate::Regex {
+                    field: "msg".into(),
+                    pattern: r"\d+ms".into(),
+                },
+                eq("level", "x"),
+            ]
+        );
+        for unsupported in [
+            r#"{app!="x"}"#,
+            r#"{app="x"} != "noise""#,
+            r#"{app="x"} |= "a" or "b""#,
+            r#"{app="x"} | line_format "y""#,
+            r#"{app="x""#,
+            r#"rate({app="x"}[1m])"#,
+        ] {
+            assert!(logql_to_filters(unsupported).is_err(), "{unsupported}");
+        }
+    }
+
+    #[test]
+    fn bulk_action_lines_with_any_spacing() {
+        assert_eq!(bulk_action(r#"{"index":{}}"#), Some("index"));
+        assert_eq!(
+            bulk_action(r#"{ "create" : { "_index" : "x" } }"#),
+            Some("create")
+        );
+        assert_eq!(bulk_action(r#"{"index":"a document field"}"#), None);
+        assert_eq!(bulk_action(r#"{"msg":"index"}"#), None);
+    }
+
+    #[test]
+    fn otlp_values_and_severity() {
+        let v = |j| otlp_any_value(&j);
+        assert_eq!(
+            v(serde_json::json!({"intValue": "42"})),
+            CellValue::Int64(42)
+        );
+        assert_eq!(
+            v(serde_json::json!({"doubleValue": 1.5})),
+            CellValue::Float64(1.5)
+        );
+        assert_eq!(
+            v(serde_json::json!({"boolValue": true})),
+            CellValue::Bool(true)
+        );
+        assert_eq!(otlp_severity(&serde_json::json!({"severityNumber": 17})), 5);
+        assert_eq!(
+            otlp_severity(&serde_json::json!({"severityText": "WARN"})),
+            4
+        );
+        assert_eq!(otlp_severity(&serde_json::json!({})), 3);
     }
 
     #[test]

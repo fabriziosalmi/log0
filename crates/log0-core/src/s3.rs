@@ -12,7 +12,8 @@ use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::segment::SegmentError;
+use crate::lifecycle::list_segment_dirs;
+use crate::segment::{SegmentError, SegmentManifest};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -145,13 +146,12 @@ pub fn archive_segments_to_s3(
     let creds = S3Credentials::from_env()?;
     let host_port = parse_http_host_port(endpoint)?;
 
+    // Directory names do not reflect age once segments have been compacted: order by time.
     let mut seg_dirs = Vec::new();
-    for entry in fs::read_dir(db_dir)? {
-        let entry = entry?;
-        let p = entry.path();
-        if p.is_dir() && p.join("manifest.json").exists() {
-            seg_dirs.push(p);
-        }
+    for dir in list_segment_dirs(db_dir)? {
+        let manifest: SegmentManifest =
+            serde_json::from_slice(&fs::read(dir.join("manifest.json"))?)?;
+        seg_dirs.push((manifest.max_ts_ns, dir));
     }
     seg_dirs.sort();
 
@@ -163,7 +163,7 @@ pub fn archive_segments_to_s3(
     let clean_prefix = prefix.trim_matches('/');
     let clean_bucket = bucket.trim_matches('/');
 
-    for seg_dir in seg_dirs.into_iter().take(eligible_count) {
+    for (_, seg_dir) in seg_dirs.into_iter().take(eligible_count) {
         let data_path = seg_dir.join("data.l0b");
         let remote_path = seg_dir.join("remote.json");
         if !data_path.exists() || remote_path.exists() {

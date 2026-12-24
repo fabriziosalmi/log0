@@ -159,18 +159,23 @@ pub fn ingest_ndjson_reader<R: BufRead>(
     };
 
     loop {
-        let mut line = String::with_capacity(512);
-        let n = reader.read_line(&mut line)?;
+        let mut buf = Vec::with_capacity(512);
+        let n = reader.read_until(b'\n', &mut buf)?;
         if n == 0 {
             break;
         }
         raw_bytes_read += n as u64;
-        let trimmed_len = line.trim_end_matches(&['\n', '\r'][..]).len();
-        if trimmed_len == 0 {
+        while matches!(buf.last(), Some(b'\n' | b'\r')) {
+            buf.pop();
+        }
+        if buf.is_empty() {
             continue;
         }
-        line.truncate(trimmed_len);
-        raw_lines.push(line);
+        // Real-world logs contain stray non-UTF-8 bytes: replace them instead of aborting.
+        raw_lines.push(
+            String::from_utf8(buf)
+                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
+        );
 
         if raw_lines.len() >= PARSE_BATCH {
             flush_batch(
