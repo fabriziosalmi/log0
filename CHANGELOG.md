@@ -19,7 +19,7 @@ All notable changes to `log0` are documented in this file.
 - `log0 serve --retention 30d` drops segments once all their rows are older than the given age. `log0 prune --older-than 30d` does it once.
 - Write-ahead log in `serve`: an ingestion request is acknowledged once its rows survive a crash, and they are recovered at the next start, exactly once. `--wal-sync always|os|off` trades durability for speed. Concurrent requests share an fsync.
 - `log0 ingest -` stores rows every `--flush-secs` (default 5), and on Ctrl-C or SIGTERM, so it can follow a live stream (`tail -F app.log | log0 ingest --db logs -`).
-- Metrics `log0_wal_errors_total`, `log0_rejected_rows_total`, and `log0_buffered_rows`.
+- Metrics `log0_wal_errors_total`, `log0_rejected_rows_total`, `log0_buffered_rows`, and `log0_segments_unreadable`.
 - Query language: `!=`, `!~`, `!=~`, `NOT`, `OR`, parentheses, `not in`, and `not contains`. A negated term is the exact complement, so rows without the field match it.
 - `extraEnv` in the Helm chart, and `/etc/log0/environment` for the systemd unit, for example for `LOG0_AUTH_TOKEN`.
 
@@ -32,7 +32,9 @@ All notable changes to `log0` are documented in this file.
 - S3 prefixes with spaces or special characters failed to authenticate, and connections to an unreachable S3 host could hang for minutes.
 - Temporary directories left by a crash are cleaned up.
 - Compaction no longer merges segments far apart in time (more than a day), which made `prune` keep old rows.
-- One unreadable segment no longer blocks the compaction of the others.
+- One unreadable segment no longer stops `serve`, compaction, or `prune`. Queries skip it with a warning. `log0 export` to OpenObserve refuses to run instead of exporting a part.
+- S3 objects of removed segments were deleted under running queries. They are now kept for five minutes while the database is served.
+- A crash during an upload to S3, or the compaction of a half-archived segment, left its object behind.
 
 ### Changed
 - Labels in the Loki API follow the rules of LogQL: a missing label is the empty string, names have underscores in place of other characters (`http.method` is `http_method`), and line filters apply to the line shown, whichever field it comes from. A `limit` above 5000 is an error instead of being lowered silently.
@@ -41,7 +43,11 @@ All notable changes to `log0` are documented in this file.
 - Invalid UTF-8 in NDJSON and `_bulk` requests is replaced instead of failing the whole request.
 - `serve` answers 503, which shippers retry, when it cannot store rows (for example on a full disk). It used to answer 200 and drop them.
 - `serve` refuses to start on a database directory that another `serve` is using.
-- Memory used by ingestion requests in progress is bounded, and syslog datagrams are written in batches.
+- Memory is bounded: a request that would take over 512 MiB once parsed gets a 413, requests wait when those in progress reach the total, bodies must arrive within 60 seconds, rows are limited to 16 MiB, and segments are also closed by size. A small compressed request could exhaust the memory of the machine.
+- Fields extracted from a line pushed through the Loki API are limited to 1024.
+- Queries are limited to 64 KiB, and rows returned over HTTP to 1,000,000. LogQL is limited to 64 operators, 16 ranges, and 32 grouping labels. A long chain of operators could crash the server.
+- Unknown escapes in LogQL strings are an error, as in Loki.
+- `| stats` accepts only `count()`. Anything else returned the row count.
 - Queries outside the Q1-Q10 fast paths read only the columns they need, prune with zone maps, Bloom filters, and templates, run in parallel, and build rows only for the final `limit`. On the 1M-row corpora, on 4 cores, typical ad-hoc filters went from about 1.1 s to 1-60 ms.
 - `--explain`, `/query`, and MCP report the chunks and bytes actually read by those queries.
 - Queries in `serve` run on snapshots: they no longer block, and are not blocked by, flushes and compactions. Compaction runs in the background.
@@ -52,6 +58,7 @@ All notable changes to `log0` are documented in this file.
 ### Fixed: queries returning wrong results
 - Fields beyond the 256-column limit of a segment could not be filtered or aggregated. They are now also returned as normal fields rather than inside `extra_kv`.
 - Fields named `ts`, `stream`, or `severity` that cannot fill the envelope (for example a Loki label called `stream`) were returned in place of the envelope value that queries match. They are now named `ts_field`, `stream_field`, and `severity_field`.
+- `field=7` and `field=7.0` match the same rows whether the segment stored the field as integer or float.
 - `ts` values that are not a time, and `stream` or `severity` values that are not strings, were dropped. They are kept as `ts_field`, `stream_field`, and `severity_field`.
 - Rows without `msg` matched `msg~""` in some queries, and large integers were rounded in segments that also held fractional values of the same field.
 - Template pruning dropped matching rows when a `msg~` phrase spanned a variable token (`msg~"after 9 seconds"`) and for some `uri=~` regexes. Pruning is now checked by a differential test against a naive scan.
@@ -65,7 +72,11 @@ All notable changes to `log0` are documented in this file.
 - Timestamps with a UTC offset, `@timestamp`/`_timestamp`/`timestamp`/`time`, numeric epochs in s/ms/us/ns (including Caddy's fractional `ts`), and CLF dates are honored. Rows without a usable timestamp get the ingestion time instead of 1970.
 - A malformed JSON line or invalid UTF-8 no longer aborts `log0 ingest`; truncated JSON is kept as plain text.
 - Segments with very large rows could exceed the 128 MiB chunk limit and become unreadable; blocks are now split by size.
-- Integers above `i64::MAX` are preserved, and a missing `msg` is no longer returned as an empty string.
+- OpenObserve endpoints dropped numeric levels, unknown severities, `stream`, `ts`, and one of `log` and `message`, and ignored `timestamp` and `time`.
+- The severity of a row is also read from ECS `log.level` and from the level of a JSON line. Unknown severities are kept as `severity_field`.
+- Renamed fields could replace a field that already had the new name.
+- OTLP lost NaN and infinite attributes, and Loki entries without a time were stored in 1970.
+- Integers beyond 64 bits are preserved, also in nested objects, and a missing `msg` is no longer returned as an empty string.
 - `/_bulk` accepts any spacing in action lines and handles `delete`; Loki push accepts structured metadata; OTLP keeps non-string bodies and double/array attributes, and honors `severityNumber` and `observedTimeUnixNano`.
 
 ### Fixed: server and lifecycle

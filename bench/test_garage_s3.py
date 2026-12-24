@@ -173,13 +173,17 @@ root_domain = ".s3.garage.localhost"
         print(f"LOCAL NVME FOOTPRINT: {local_before/1048576:.2f} MiB -> {local_after/1048576:.2f} MiB ({reduction_pct:.1f}% freed, 0 data.l0b remaining)")
 
         # 4. Start `log0 serve` over the S3-offloaded DB and verify 10/10 oracle match + S3 byte pruning
-        serve_proc = subprocess.Popen(
-            [str(log0_bin), "serve", "--db", str(db_dir), "--listen", "127.0.0.1:19530", "--compact-interval-secs", "0"],
-            env=s3_env,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-        )
-        wait_health("http://127.0.0.1:19530")
+        def start_server() -> subprocess.Popen:
+            proc = subprocess.Popen(
+                [str(log0_bin), "serve", "--db", str(db_dir), "--listen", "127.0.0.1:19530", "--compact-interval-secs", "0"],
+                env=s3_env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            wait_health("http://127.0.0.1:19530")
+            return proc
+
+        serve_proc = start_server()
 
         qp = manifest["query_params"]
         q3_s, q3_e = ns_to_rfc3339(qp["q3_window_start_ns"]), ns_to_rfc3339(qp["q3_window_end_ns"])
@@ -220,7 +224,8 @@ root_domain = ".s3.garage.localhost"
             if name == "Q4":
                 assert resp["bytes_read"] < 200_000, f"Q4 template pruning failed on S3: read {resp['bytes_read']} bytes"
 
-        # 5. Prune the oldest segment while Garage is up: its object must be deleted too.
+        # 5. Prune the oldest segment while Garage is up: its object must be deleted too, but not
+        # under the queries of a running server.
         def bucket_objects() -> int:
             info = subprocess.check_output(["docker", "exec", cname, "/garage", "bucket", "info", "log0-cold"], text=True)
             return int(re.search(r"Objects:\s+(\d+)", info).group(1))
@@ -232,14 +237,22 @@ root_domain = ".s3.garage.localhost"
         segs = sorted(json.loads(p.read_text())["max_ts_ns"] for p in db_dir.glob("seg_*/manifest.json"))
         pr = prune(ns_to_rfc3339(segs[0] + 1))
         assert pr.returncode == 0 and "pruned 1 segments" in pr.stdout, pr
+        assert bucket_objects() == 4, "object deleted while the database is being served"
+        serve_proc.terminate()
+        serve_proc.wait(timeout=10)
+        pr = prune("2000-01-01T00:00:00Z")
+        assert pr.returncode == 0, pr
         assert bucket_objects() == 3, f"object of the pruned segment not deleted: {bucket_objects()} left"
         print("  PRUNE: PASS (segment and its S3 object deleted, 3 objects left)")
 
         # 6. BREAK-TEST: Stop Garage S3 container -> query MUST fail with S3 connection error (proving zero local cache cheat)
+        serve_proc = start_server()
         subprocess.run(["docker", "rm", "-f", cname], check=True, stdout=subprocess.DEVNULL)
         st, raw = http_req("http://127.0.0.1:19530/query", "POST", queries[0][1].encode())
         assert st >= 400 and b"S3 connect" in raw, f"expected S3 connect failure after stopping Garage, got HTTP {st}: {raw}"
         print("  BREAK-TEST (Garage S3 stopped): PASS (explicit S3 connect error, zero local data.l0b cheat)")
+        serve_proc.terminate()
+        serve_proc.wait(timeout=10)
 
         # 7. With S3 down, prune hides the segment, reports the failure, and keeps the pointer for a retry.
         pr = prune(ns_to_rfc3339(segs[1] + 1))

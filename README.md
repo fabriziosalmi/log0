@@ -96,8 +96,10 @@ Grafana and `logcli` use LogQL. `log0` supports stream selectors, line filters, 
 
 - **Nothing acknowledged is lost**: `log0 serve` answers an ingestion request once its rows are on disk in a write-ahead log. After a crash or power failure, the next start recovers them, exactly once. If it cannot store rows, for example on a full disk, it answers `503` and shippers retry. Syslog over UDP has no acknowledgements, so it can still lose messages.
 - **Trade durability for speed** with `--wal-sync os` (safe if the process crashes, not on power failure) or `--wal-sync off`. With the default, `always`, shippers that send one request at a time gain the most from larger batches.
-- **Delete old data** with `log0 serve --retention 30d`, or once with `log0 prune --db ./my-logs --older-than 30d`. Objects archived to S3 are deleted too. Whole segments are dropped, so some rows stay a little longer.
+- **Delete old data** with `log0 serve --retention 30d`, or once with `log0 prune --db ./my-logs --older-than 30d`. Objects archived to S3 are deleted too, five minutes later while `serve` is running, so that queries in progress can finish. Whole segments are dropped, so some rows stay a little longer.
 - **One `serve` per directory**, but `log0 ingest`, `compact`, `prune`, `archive`, and `query` can run next to it. New rows become visible to queries, also in `serve`, within `--flush-secs`.
+- **Limits.** One request may take up to 512 MiB of memory once parsed, or it gets a 413, and one row up to 16 MiB. Requests wait when those in progress reach the total. Normal shippers stay far below this, but several of the largest requests at once can bring `serve` to about 4 GB, so give it that much if you do not trust the clients.
+- **A damaged segment does not stop the rest.** Queries skip it with a warning, and `log0_segments_unreadable` in `/metrics` counts it.
 
 To follow a file without a shipper, use `tail -F app.log | log0 ingest --db ./my-logs -`.
 
@@ -157,6 +159,8 @@ Offload immutable segment payloads to any S3-compatible store (verified against 
 LOG0_S3_ACCESS_KEY_ID=... LOG0_S3_SECRET_ACCESS_KEY=... \
   log0 archive --db ./my-logs --s3-endpoint http://127.0.0.1:3900 --s3-bucket log0-cold --s3-region garage
 ```
+
+Copies of an archived database share its S3 objects: pruning or compacting one copy deletes objects that the others still need.
 
 In end-to-end tests against Garage S3 (1M rows), `log0 archive` freed **93.6% of local NVMe space** while answering `Q1`-`Q10` with **10/10 exactness** and cutting S3 egress by up to **99.7%** (reading only `98 KiB` for phrase queries via HTTP `Range` requests).
 
