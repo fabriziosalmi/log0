@@ -13,6 +13,7 @@ use crate::segment::{EXTRA_KV, SegmentBuilder, SegmentError, SegmentReader};
 use crate::store::{MaintenanceLock, list_segment_dirs, remove_segment, replace_segments};
 use crate::time::format_rfc3339_ns;
 use crate::types::{CellValue, severity_to_u8};
+use crate::wal;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct SegmentInfo {
@@ -207,6 +208,11 @@ pub fn compact_segments(
             group.iter().map(|&i| db.segments[i].as_ref()).collect();
         let dirs: Vec<PathBuf> = segments.iter().map(|s| s.dir.clone()).collect();
         let merged = merge_segments(&segments, cfg)
+            .map(|mut merged| {
+                let ids = segments.iter().flat_map(|s| &s.manifest.wal_ids);
+                merged.wal_ids = ids.filter(|id| wal::exists(db_dir, id)).cloned().collect();
+                merged
+            })
             .and_then(|merged| replace_segments(db_dir, &merged, &dirs).map(|()| merged.len()));
         match merged {
             Ok(rows) => {

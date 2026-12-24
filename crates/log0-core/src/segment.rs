@@ -87,6 +87,9 @@ pub struct SegmentManifest {
     pub templates: Vec<TemplateEntry>,
     pub columns: Vec<ColumnSchema>,
     pub blocks: Vec<BlockMeta>,
+    /// Write-ahead log files whose rows are in this segment, and need no replay.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wal_ids: Vec<String>,
 }
 
 /// Column holding, as a JSON object, the fields beyond the per-segment column limit.
@@ -117,6 +120,8 @@ pub struct SegmentBuilder {
     col_names: Vec<String>,
     col_values: Vec<Vec<CellValue>>,
     extra_kv_col: Option<usize>,
+    /// Write-ahead log files whose rows are all in this buffer.
+    pub wal_ids: Vec<String>,
 }
 
 impl SegmentBuilder {
@@ -141,6 +146,7 @@ impl SegmentBuilder {
             col_names: Vec::with_capacity(32),
             col_values: Vec::with_capacity(32),
             extra_kv_col: None,
+            wal_ids: Vec::new(),
         }
     }
 
@@ -791,6 +797,7 @@ impl SegmentBuilder {
             min_ts_ns: seg_min_ts,
             max_ts_ns: seg_max_ts,
             streams: self.streams.clone(),
+            wal_ids: self.wal_ids.clone(),
             templates,
             columns: schema,
             blocks: blocks_meta,

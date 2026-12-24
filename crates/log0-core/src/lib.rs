@@ -16,8 +16,10 @@ pub mod store;
 pub mod template;
 pub mod time;
 pub mod types;
+pub mod wal;
 
-pub use ingest::{IngestConfig, IngestStats, ingest_ndjson, ingest_ndjson_reader};
+pub use fast_json::ParsedRow;
+pub use ingest::{IngestConfig, IngestStats, Ingestor, ingest_ndjson, ingest_ndjson_reader};
 pub use lifecycle::{
     CompactReport, DEFAULT_MAX_SPAN_NS, InspectReport, PruneReport, SegmentInfo, compact_segments,
     count_compactable, inspect_database, prune_before,
@@ -28,6 +30,7 @@ pub use s3::{ArchiveReport, RemoteSegmentPointer, archive_segments_to_s3};
 pub use segment::{DecodedBlock, SegmentBuilder, SegmentError, SegmentManifest, SegmentReader};
 pub use store::{MaintenanceLock, write_segment};
 pub use types::{CellValue, ColumnType, CompressionCodec};
+pub use wal::{Wal, WalSync};
 
 #[cfg(test)]
 mod tests {
