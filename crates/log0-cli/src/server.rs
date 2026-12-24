@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{ErrorKind, Read};
+use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -16,7 +16,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use log0_core::fast_json::{cell_to_ts_ns, parse_log_line_auto};
+use base64::prelude::{BASE64_STANDARD, Engine as _};
 use log0_core::ql::CmpOp;
 use log0_core::time::{epoch_f64_to_ns, epoch_to_ns, parse_rfc3339_ns};
 use log0_core::types::severity_to_u8;
@@ -26,7 +26,6 @@ use log0_core::{
     OutputStage, ParsedRow, Predicate, QueryOptions, QueryOutput, QueryPlan, RowOrder, WalSync,
     parse_query,
 };
-use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::net::{TcpListener, UdpSocket};
@@ -35,6 +34,8 @@ use crate::engine::{
     Batch, Buffer, Compactor, IngestQueue, Metrics, Store, lock_for_serving, run_auto_compaction,
     run_retention,
 };
+use crate::gostring::take_go_string;
+use crate::ingest;
 use crate::peers::{
     PeerFailure, merge_query_outputs, normalize_peer_addr, prepare_fanout_query, query_peer_http,
 };
@@ -58,18 +59,18 @@ pub struct ServeConfig {
     pub retention: Option<Duration>,
 }
 
-struct AppState {
+pub struct AppState {
     store: Arc<Store>,
     compactor: Arc<Compactor>,
-    ingest: IngestQueue,
-    metrics: Arc<Metrics>,
+    pub ingest: IngestQueue,
+    pub metrics: Arc<Metrics>,
     peers: Vec<String>,
     peer_timeout: Duration,
     peer_strict: bool,
     auth_token: Option<String>,
 }
 
-type HttpError = (StatusCode, String);
+pub type HttpError = (StatusCode, String);
 
 pub fn now_ns() -> i64 {
     SystemTime::now()
@@ -134,9 +135,6 @@ async fn metrics_handler(State(state): State<Arc<AppState>>) -> String {
     )
 }
 
-/// Hard ceiling on decompressed HTTP request body size (128 MiB) to prevent OOM decompression bombs.
-const MAX_DECOMPRESSED_HTTP_BYTES: u64 = 128 * 1024 * 1024;
-
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -146,6 +144,24 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+/// The secret sent with a request: a bearer token, or the password of `Basic` or `ApiKey`
+/// credentials, which is all that Elasticsearch clients can send.
+fn auth_secret(headers: &HeaderMap) -> Option<String> {
+    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let (scheme, credentials) = value.split_once(' ')?;
+    let credentials = credentials.trim();
+    if scheme.eq_ignore_ascii_case("bearer") {
+        return Some(credentials.to_string());
+    }
+    if !scheme.eq_ignore_ascii_case("basic") && !scheme.eq_ignore_ascii_case("apikey") {
+        return None;
+    }
+    let decoded = String::from_utf8(BASE64_STANDARD.decode(credentials).ok()?).ok()?;
+    decoded
+        .split_once(':')
+        .map(|(_, secret)| secret.to_string())
 }
 
 async fn bearer_auth_middleware(
@@ -159,497 +175,10 @@ async fn bearer_auth_middleware(
     if expected.is_empty() || req.uri().path() == "/health" {
         return next.run(req).await;
     }
-    let supplied = req
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| {
-            s.strip_prefix("Bearer ")
-                .or_else(|| s.strip_prefix("bearer "))
-        });
-    match supplied {
+    match auth_secret(req.headers()) {
         Some(tok) if constant_time_eq(tok.as_bytes(), expected.as_bytes()) => next.run(req).await,
         _ => (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response(),
     }
-}
-
-/// Transparently decompresses `Content-Encoding: gzip` or `zstd` HTTP request bodies
-/// with a strict decompressed size cap (`MAX_DECOMPRESSED_HTTP_BYTES`).
-fn decode_http_body(headers: &HeaderMap, body: Bytes) -> Result<Vec<u8>, HttpError> {
-    let enc = headers
-        .get(header::CONTENT_ENCODING)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.trim().to_ascii_lowercase());
-    let init_cap = body.len().saturating_mul(2).min(4 * 1024 * 1024);
-    match enc.as_deref() {
-        Some("gzip") => {
-            let dec = flate2::read::MultiGzDecoder::new(body.as_ref());
-            let mut out = Vec::with_capacity(init_cap);
-            dec.take(MAX_DECOMPRESSED_HTTP_BYTES + 1)
-                .read_to_end(&mut out)
-                .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid gzip body: {e}")))?;
-            if out.len() as u64 > MAX_DECOMPRESSED_HTTP_BYTES {
-                return Err((
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    format!("decompressed gzip body exceeds {MAX_DECOMPRESSED_HTTP_BYTES} bytes"),
-                ));
-            }
-            Ok(out)
-        }
-        Some("zstd") => {
-            let dec = zstd::stream::read::Decoder::new(body.as_ref())
-                .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid zstd body: {e}")))?;
-            let mut out = Vec::with_capacity(init_cap);
-            dec.take(MAX_DECOMPRESSED_HTTP_BYTES + 1)
-                .read_to_end(&mut out)
-                .map_err(|e| (StatusCode::BAD_REQUEST, format!("zstd decode failed: {e}")))?;
-            if out.len() as u64 > MAX_DECOMPRESSED_HTTP_BYTES {
-                return Err((
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    format!("decompressed zstd body exceeds {MAX_DECOMPRESSED_HTTP_BYTES} bytes"),
-                ));
-            }
-            Ok(out)
-        }
-        _ => Ok(body.to_vec()),
-    }
-}
-
-/// Parses a request body and stores its rows. On success they survive a crash.
-async fn submit(
-    state: &AppState,
-    headers: &HeaderMap,
-    body: Bytes,
-    parse: impl FnOnce(&[u8]) -> Result<Vec<ParsedRow>, String> + Send + 'static,
-) -> Result<usize, HttpError> {
-    let _permit = state.ingest.reserve(body.len()).await;
-    let headers = headers.clone();
-    let (bytes, batch) = tokio::task::spawn_blocking(move || {
-        let decoded = decode_http_body(&headers, body)?;
-        let rows = parse(&decoded).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-        Ok::<_, HttpError>((decoded.len(), Batch::new(rows)))
-    })
-    .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
-    let rows = batch.len();
-    // Shippers retry on 503.
-    state
-        .ingest
-        .store(batch)
-        .await
-        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
-    state.metrics.count_ingested(rows, bytes);
-    Ok(rows)
-}
-
-async fn insert_ndjson_handler(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Result<(StatusCode, String), HttpError> {
-    let count = submit(&state, &headers, body, move |decoded| {
-        let text = std::str::from_utf8(decoded).map_err(|e| format!("invalid utf8: {e}"))?;
-        let lines: Vec<&str> = text
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .collect();
-        lines
-            .par_iter()
-            .map(|line| parse_log_line_auto(line).map_err(|e| e.to_string()))
-            .collect()
-    })
-    .await?;
-
-    Ok((StatusCode::OK, format!("{{\"ingested\":{count}}}\n")))
-}
-
-/// OpenObserve-compatible JSON array ingestion (`POST /api/{org}/{stream}/_json`).
-async fn openobserve_json_handler(
-    State(state): State<Arc<AppState>>,
-    AxumPath((org, stream)): AxumPath<(String, String)>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Result<(StatusCode, Json<Value>), HttpError> {
-    let default_stream = format!("{org}/{stream}");
-    let count = submit(&state, &headers, body, move |decoded| {
-        let parsed: Value = serde_json::from_slice(decoded)
-            .map_err(|e| format!("invalid OpenObserve _json payload: {e}"))?;
-        let items = match parsed {
-            Value::Array(arr) => arr,
-            Value::Object(_) => vec![parsed],
-            _ => return Err("OpenObserve _json expects a JSON array or object".into()),
-        };
-        let mut out = Vec::with_capacity(items.len());
-        for item in items {
-            out.push(openobserve_value_to_row(item, &default_stream, &org)?);
-        }
-        Ok(out)
-    })
-    .await?;
-
-    Ok((
-        StatusCode::OK,
-        Json(serde_json::json!({
-            "code": 200,
-            "status": [{
-                "name": stream,
-                "successful": count,
-                "failed": 0
-            }]
-        })),
-    ))
-}
-
-/// OpenObserve-compatible NDJSON ingestion (`POST /api/{org}/{stream}/_multi`).
-async fn openobserve_multi_handler(
-    State(state): State<Arc<AppState>>,
-    AxumPath((org, stream)): AxumPath<(String, String)>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Result<(StatusCode, Json<Value>), HttpError> {
-    let default_stream = format!("{org}/{stream}");
-    let count = submit(&state, &headers, body, move |decoded| {
-        let text = std::str::from_utf8(decoded).map_err(|e| format!("invalid utf8: {e}"))?;
-        let mut out = Vec::new();
-        for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
-            let val: Value = serde_json::from_str(line)
-                .map_err(|e| format!("invalid NDJSON line in _multi: {e}"))?;
-            out.push(openobserve_value_to_row(val, &default_stream, &org)?);
-        }
-        Ok(out)
-    })
-    .await?;
-
-    Ok((
-        StatusCode::OK,
-        Json(serde_json::json!({
-            "code": 200,
-            "status": [{
-                "name": stream,
-                "successful": count,
-                "failed": 0
-            }]
-        })),
-    ))
-}
-
-fn openobserve_value_to_row(
-    val: Value,
-    default_stream: &str,
-    org: &str,
-) -> Result<ParsedRow, String> {
-    let map = match val {
-        Value::Object(m) => m,
-        _ => return Err("OpenObserve log entry must be a JSON object".into()),
-    };
-    let ts_ns = map
-        .get("_timestamp")
-        .or_else(|| map.get("@timestamp"))
-        .or_else(|| map.get("ts"))
-        .and_then(|v| cell_to_ts_ns(&CellValue::from_json(v.clone())))
-        .unwrap_or_else(now_ns);
-    // Enforce URL path-scoped stream and org (prevent body fields from spoofing tenant/stream).
-    let stream = default_stream.to_string();
-    let sev_str = map
-        .get("severity")
-        .or_else(|| map.get("level"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("info");
-    let severity = severity_to_u8(sev_str);
-
-    let mut fields = Vec::with_capacity(map.len() + 1);
-    fields.push(("org".to_string(), CellValue::Str(org.to_string())));
-    for (k, v) in map {
-        if matches!(
-            k.as_str(),
-            "_timestamp" | "@timestamp" | "ts" | "stream" | "org" | "severity" | "level"
-        ) {
-            continue;
-        }
-        let key = if k == "log" || k == "message" {
-            "msg".to_string()
-        } else {
-            k
-        };
-        fields.push((key, CellValue::from_json(v)));
-    }
-    Ok(ParsedRow {
-        ts_ns,
-        stream,
-        severity,
-        fields,
-    })
-}
-
-async fn openobserve_bulk_alias(
-    state: State<Arc<AppState>>,
-    _path: AxumPath<String>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Result<(StatusCode, String), HttpError> {
-    elastic_bulk_handler(state, headers, body).await
-}
-
-async fn openobserve_otlp_alias(
-    state: State<Arc<AppState>>,
-    _path: AxumPath<String>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Result<(StatusCode, String), HttpError> {
-    otlp_logs_handler(state, headers, body).await
-}
-
-/// Returns the action of an Elasticsearch bulk metadata line such as `{"index": {...}}`.
-fn bulk_action(line: &str) -> Option<&'static str> {
-    let key = line.strip_prefix('{')?.trim_start().strip_prefix('"')?;
-    let (name, rest) = key.split_once('"')?;
-    let action = ["index", "create", "update", "delete"]
-        .into_iter()
-        .find(|a| *a == name)?;
-    rest.trim_start()
-        .strip_prefix(':')?
-        .trim_start()
-        .starts_with('{')
-        .then_some(action)
-}
-
-/// Elasticsearch / OpenSearch Bulk API shim (`POST /_bulk`) for Filebeat, Logstash, Vector.
-async fn elastic_bulk_handler(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Result<(StatusCode, String), HttpError> {
-    let t0 = Instant::now();
-    let count = submit(&state, &headers, body, move |decoded| {
-        let text = std::str::from_utf8(decoded).map_err(|e| format!("invalid utf8: {e}"))?;
-        let lines: Vec<&str> = text
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .collect();
-        let mut doc_lines = Vec::with_capacity(lines.len() / 2 + 1);
-        let mut i = 0;
-        while i < lines.len() {
-            match bulk_action(lines[i]) {
-                Some("delete") => i += 1,
-                Some("update") => return Err("_bulk update is not supported".into()),
-                Some(_) if i + 1 < lines.len() => {
-                    doc_lines.push(lines[i + 1]);
-                    i += 2;
-                }
-                _ => {
-                    doc_lines.push(lines[i]);
-                    i += 1;
-                }
-            }
-        }
-        doc_lines
-            .par_iter()
-            .map(|line| parse_log_line_auto(line).map_err(|e| e.to_string()))
-            .collect()
-    })
-    .await?;
-
-    let took_ms = t0.elapsed().as_millis();
-    Ok((
-        StatusCode::OK,
-        format!("{{\"took\":{took_ms},\"errors\":false,\"ingested\":{count},\"items\":[]}}\n"),
-    ))
-}
-
-#[derive(Deserialize)]
-struct LokiPushRequest {
-    streams: Vec<LokiStream>,
-}
-
-#[derive(Deserialize)]
-struct LokiStream {
-    stream: std::collections::BTreeMap<String, String>,
-    values: Vec<LokiEntry>,
-}
-
-/// `[ts, line]` or `[ts, line, {structured metadata}]`.
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum LokiEntry {
-    WithMetadata(String, String, serde_json::Map<String, Value>),
-    Plain(String, String),
-}
-
-/// Loki-compatible push API (`/loki/api/v1/push`) for Vector, Alloy, Promtail, Fluent Bit.
-async fn loki_push_handler(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Result<StatusCode, HttpError> {
-    submit(&state, &headers, body, loki_json_rows).await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-fn loki_json_rows(decoded: &[u8]) -> Result<Vec<ParsedRow>, String> {
-    let payload: LokiPushRequest =
-        serde_json::from_slice(decoded).map_err(|e| format!("invalid Loki JSON: {e}"))?;
-
-    let mut rows = Vec::new();
-    for s in payload.streams {
-        let stream_name = s
-            .stream
-            .get("service")
-            .or_else(|| s.stream.get("job"))
-            .or_else(|| s.stream.get("app"))
-            .cloned()
-            .unwrap_or_else(|| "loki".to_string());
-        let default_sev = s
-            .stream
-            .get("level")
-            .map(|l| severity_to_u8(l))
-            .unwrap_or_else(|| severity_to_u8("info"));
-
-        for entry in s.values {
-            let (ts_str, line, metadata) = match entry {
-                LokiEntry::WithMetadata(ts, line, meta) => (ts, line, meta),
-                LokiEntry::Plain(ts, line) => (ts, line, serde_json::Map::new()),
-            };
-            let ts_ns = ts_str.parse::<i64>().unwrap_or_else(|_| now_ns());
-            let mut fields = Vec::with_capacity(s.stream.len() + 1);
-            for (k, v) in &s.stream {
-                fields.push((k.clone(), CellValue::Str(v.clone())));
-            }
-            fields.extend(
-                metadata
-                    .into_iter()
-                    .map(|(k, v)| (k, CellValue::from_json(v))),
-            );
-            fields.push(("msg".to_string(), CellValue::Str(line)));
-            rows.push(ParsedRow {
-                ts_ns,
-                stream: stream_name.clone(),
-                severity: default_sev,
-                fields,
-            });
-        }
-    }
-
-    Ok(rows)
-}
-
-/// Converts an OTLP `AnyValue` into a cell; arrays, maps, and bytes are kept as JSON text.
-fn otlp_any_value(v: &Value) -> CellValue {
-    let Some((kind, inner)) = v.as_object().and_then(|m| m.iter().next()) else {
-        return CellValue::Null;
-    };
-    match kind.as_str() {
-        // 64-bit integers are strings in the OTLP JSON encoding.
-        "intValue" => inner
-            .as_str()
-            .and_then(|s| s.parse().ok())
-            .map_or_else(|| CellValue::from_json(inner.clone()), CellValue::Int64),
-        _ => CellValue::from_json(inner.clone()),
-    }
-}
-
-/// Reads an OTLP nanosecond timestamp, where 0 means "unknown".
-fn otlp_time_ns(rec: &Value, key: &str) -> Option<i64> {
-    let v = rec.get(key)?;
-    v.as_str()
-        .and_then(|s| s.parse::<i64>().ok())
-        .or_else(|| v.as_i64())
-        .filter(|&ns| ns > 0)
-}
-
-/// Severity from `severityText`, else from the `severityNumber` ranges of the OTLP spec.
-fn otlp_severity(rec: &Value) -> u8 {
-    let from_text = rec
-        .get("severityText")
-        .and_then(Value::as_str)
-        .map_or(0, severity_to_u8);
-    if from_text != 0 {
-        return from_text;
-    }
-    match rec.get("severityNumber").and_then(Value::as_u64) {
-        Some(n @ 1..=24) => ((n - 1) / 4 + 1) as u8,
-        _ => severity_to_u8("info"),
-    }
-}
-
-/// OTLP/HTTP JSON logs receiver (`/v1/logs`).
-async fn otlp_logs_handler(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Result<(StatusCode, String), HttpError> {
-    submit(&state, &headers, body, otlp_json_rows).await?;
-    Ok((StatusCode::OK, "{}\n".into()))
-}
-
-fn otlp_json_rows(decoded: &[u8]) -> Result<Vec<ParsedRow>, String> {
-    let root: Value =
-        serde_json::from_slice(decoded).map_err(|e| format!("invalid OTLP JSON: {e}"))?;
-
-    let mut rows = Vec::new();
-    if let Some(res_logs) = root.get("resourceLogs").and_then(Value::as_array) {
-        for rl in res_logs {
-            let mut service = "otlp".to_string();
-            if let Some(attrs) = rl
-                .get("resource")
-                .and_then(|r| r.get("attributes"))
-                .and_then(Value::as_array)
-            {
-                for a in attrs {
-                    if a.get("key").and_then(Value::as_str) == Some("service.name")
-                        && let Some(sv) = a
-                            .get("value")
-                            .and_then(|v| v.get("stringValue"))
-                            .and_then(Value::as_str)
-                    {
-                        service = sv.to_string();
-                    }
-                }
-            }
-
-            if let Some(scope_logs) = rl.get("scopeLogs").and_then(Value::as_array) {
-                for sl in scope_logs {
-                    if let Some(records) = sl.get("logRecords").and_then(Value::as_array) {
-                        for rec in records {
-                            let ts_ns = otlp_time_ns(rec, "timeUnixNano")
-                                .or_else(|| otlp_time_ns(rec, "observedTimeUnixNano"))
-                                .unwrap_or_else(now_ns);
-                            let sev = otlp_severity(rec);
-                            let msg = rec
-                                .get("body")
-                                .map(|b| otlp_any_value(b).to_lossless_string())
-                                .unwrap_or_default();
-
-                            let mut fields = vec![("msg".to_string(), CellValue::Str(msg))];
-                            if let Some(tid) = rec.get("traceId").and_then(Value::as_str)
-                                && !tid.is_empty()
-                            {
-                                fields.push(("trace_id".into(), CellValue::Str(tid.into())));
-                            }
-                            if let Some(attrs) = rec.get("attributes").and_then(Value::as_array) {
-                                for a in attrs {
-                                    if let (Some(k), Some(vobj)) =
-                                        (a.get("key").and_then(Value::as_str), a.get("value"))
-                                    {
-                                        fields.push((k.into(), otlp_any_value(vobj)));
-                                    }
-                                }
-                            }
-                            rows.push(ParsedRow {
-                                ts_ns,
-                                stream: service.clone(),
-                                severity: sev,
-                                fields,
-                            });
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    Ok(rows)
 }
 
 async fn flush_buffer(state: &AppState) -> Result<usize, HttpError> {
@@ -910,33 +439,6 @@ struct LokiRangeParams {
     direction: Option<String>,
 }
 
-/// Takes a LogQL string literal (`"..."` with escapes, or a raw `` `...` ``) off the front of `s`.
-fn take_logql_string(s: &str) -> Result<(String, &str), String> {
-    let s = s.trim_start();
-    if let Some(raw) = s.strip_prefix('`') {
-        let (lit, rest) = raw.split_once('`').ok_or("unterminated LogQL string")?;
-        return Ok((lit.to_string(), rest));
-    }
-    let body = s
-        .strip_prefix('"')
-        .ok_or_else(|| format!("expected a LogQL string at: {s}"))?;
-    let mut out = String::new();
-    let mut chars = body.char_indices();
-    while let Some((i, ch)) = chars.next() {
-        match ch {
-            '"' => return Ok((out, &body[i + 1..])),
-            '\\' => match chars.next() {
-                Some((_, 'n')) => out.push('\n'),
-                Some((_, 't')) => out.push('\t'),
-                Some((_, c)) => out.push(c),
-                None => break,
-            },
-            c => out.push(c),
-        }
-    }
-    Err("unterminated LogQL string".into())
-}
-
 /// Takes a `label = "value"` or `label =~ "regex"` matcher off the front of `s`.
 /// Returns `None` as the predicate when it matches every row.
 fn take_logql_matcher(s: &str) -> Result<(Option<Predicate>, &str), String> {
@@ -948,7 +450,7 @@ fn take_logql_matcher(s: &str) -> Result<(Option<Predicate>, &str), String> {
     let field = s[..end].to_string();
     let rest = s[end..].trim_start();
     if let Some(rest) = rest.strip_prefix("=~") {
-        let (re, rest) = take_logql_string(rest)?;
+        let (re, rest) = take_go_string(rest)?;
         let always_set = matches!(field.as_str(), "stream" | "severity");
         let pred = (re != ".*" && !(re == ".+" && always_set)).then(|| Predicate::Regex {
             field,
@@ -956,7 +458,7 @@ fn take_logql_matcher(s: &str) -> Result<(Option<Predicate>, &str), String> {
         });
         Ok((pred, rest))
     } else if let Some(rest) = rest.strip_prefix('=') {
-        let (value, rest) = take_logql_string(rest)?;
+        let (value, rest) = take_go_string(rest)?;
         Ok((Some(Predicate::Eq { field, value }), rest))
     } else {
         Err(format!("unsupported LogQL operator at: {rest}"))
@@ -994,13 +496,13 @@ fn logql_to_filters(logql: &str) -> Result<Vec<Predicate>, String> {
         }
         let field = "msg".to_string();
         if let Some(after) = rest.strip_prefix("|=") {
-            let (substring, after) = take_logql_string(after)?;
+            let (substring, after) = take_go_string(after)?;
             if !substring.is_empty() {
                 filters.push(Predicate::Contains { field, substring });
             }
             rest = after;
         } else if let Some(after) = rest.strip_prefix("|~") {
-            let (pattern, after) = take_logql_string(after)?;
+            let (pattern, after) = take_go_string(after)?;
             if !pattern.is_empty() {
                 filters.push(Predicate::Regex { field, pattern });
             }
@@ -1284,23 +786,13 @@ pub fn run_serve(cfg: ServeConfig) -> Result<(), Box<dyn std::error::Error>> {
         let app = Router::new()
             .route("/health", get(health))
             .route("/metrics", get(metrics_handler))
-            .route("/insert/ndjson", post(insert_ndjson_handler))
-            .route("/_bulk", post(elastic_bulk_handler))
-            .route("/api/{org}/{stream}/_json", post(openobserve_json_handler))
-            .route(
-                "/api/{org}/{stream}/_multi",
-                post(openobserve_multi_handler),
-            )
-            .route("/api/{org}/_bulk", post(openobserve_bulk_alias))
-            .route("/api/{org}/v1/logs", post(openobserve_otlp_alias))
-            .route("/loki/api/v1/push", post(loki_push_handler))
+            .merge(ingest::routes())
             .route("/loki/api/v1/labels", get(loki_labels_handler))
             .route(
                 "/loki/api/v1/label/{name}/values",
                 get(loki_label_values_handler),
             )
             .route("/loki/api/v1/query_range", get(loki_query_range_handler))
-            .route("/v1/logs", post(otlp_logs_handler))
             .route("/internal/flush", post(flush_handler))
             .route("/internal/compact", post(compact_handler))
             .route("/query", get(query_get_handler).post(query_post_handler))
@@ -1365,24 +857,6 @@ pub async fn shutdown_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
-
-    #[test]
-    fn decode_http_body_rejects_gzip_decompression_bomb() {
-        // Compress 130 MiB of zeros into a tiny ~130 KiB gzip bomb (< 32 MiB wire limit).
-        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-        let zeros = vec![0u8; 1024 * 1024];
-        for _ in 0..130 {
-            enc.write_all(&zeros).unwrap();
-        }
-        let gz = enc.finish().unwrap();
-        assert!(gz.len() < 1024 * 1024, "bomb should be tiny on wire");
-
-        let mut headers = HeaderMap::new();
-        headers.insert(header::CONTENT_ENCODING, "gzip".parse().unwrap());
-        let err = decode_http_body(&headers, Bytes::from(gz)).unwrap_err();
-        assert_eq!(err.0, StatusCode::PAYLOAD_TOO_LARGE);
-    }
 
     fn eq(field: &str, value: &str) -> Predicate {
         Predicate::Eq {
@@ -1432,58 +906,27 @@ mod tests {
     }
 
     #[test]
-    fn bulk_action_lines_with_any_spacing() {
-        assert_eq!(bulk_action(r#"{"index":{}}"#), Some("index"));
-        assert_eq!(
-            bulk_action(r#"{ "create" : { "_index" : "x" } }"#),
-            Some("create")
-        );
-        assert_eq!(bulk_action(r#"{"index":"a document field"}"#), None);
-        assert_eq!(bulk_action(r#"{"msg":"index"}"#), None);
-    }
-
-    #[test]
-    fn otlp_values_and_severity() {
-        let v = |j| otlp_any_value(&j);
-        assert_eq!(
-            v(serde_json::json!({"intValue": "42"})),
-            CellValue::Int64(42)
-        );
-        assert_eq!(
-            v(serde_json::json!({"doubleValue": 1.5})),
-            CellValue::Float64(1.5)
-        );
-        assert_eq!(
-            v(serde_json::json!({"boolValue": true})),
-            CellValue::Bool(true)
-        );
-        assert_eq!(otlp_severity(&serde_json::json!({"severityNumber": 17})), 5);
-        assert_eq!(
-            otlp_severity(&serde_json::json!({"severityText": "WARN"})),
-            4
-        );
-        assert_eq!(otlp_severity(&serde_json::json!({})), 3);
-    }
-
-    #[test]
-    fn constant_time_eq_and_openobserve_path_scoping() {
+    fn constant_time_comparison() {
         assert!(constant_time_eq(b"secret-token-123", b"secret-token-123"));
         assert!(!constant_time_eq(b"secret-token-123", b"secret-token-124"));
         assert!(!constant_time_eq(b"short", b"longer"));
+    }
 
-        let spoofed = serde_json::json!({
-            "org": "evil-tenant",
-            "stream": "evil/stream",
-            "severity": "error",
-            "log": "hello"
-        });
-        let row = openobserve_value_to_row(spoofed, "prod/waf", "prod").unwrap();
-        assert_eq!(row.stream, "prod/waf");
-        assert!(
-            row.fields
-                .iter()
-                .filter(|(k, _)| k == "org")
-                .all(|(_, v)| v.to_lossless_string() == "prod")
-        );
+    #[test]
+    fn auth_secret_from_every_scheme() {
+        let secret = |value: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::AUTHORIZATION, value.parse().unwrap());
+            auth_secret(&headers)
+        };
+        let encoded = BASE64_STANDARD.encode("user:to:ken");
+        assert_eq!(secret("Bearer to:ken").as_deref(), Some("to:ken"));
+        for scheme in ["Basic", "ApiKey", "basic"] {
+            let secret = secret(&format!("{scheme} {encoded}"));
+            assert_eq!(secret.as_deref(), Some("to:ken"));
+        }
+        for invalid in ["Basic", "Basic %%%", "Digest x", "to:ken"] {
+            assert_eq!(secret(invalid), None);
+        }
     }
 }

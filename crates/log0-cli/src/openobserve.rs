@@ -6,6 +6,7 @@ use std::net::TcpStream;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use base64::prelude::{BASE64_STANDARD, Engine as _};
 use log0_core::time::parse_rfc3339_ns;
 use log0_core::{Database, parse_query};
 use serde::Serialize;
@@ -18,30 +19,6 @@ pub struct OpenObserveExportReport {
     pub compressed_bytes_sent: u64,
     pub raw_bytes_sent: u64,
     pub elapsed_ms: f64,
-}
-
-fn base64_encode(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
-        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(triple & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
 }
 
 fn parse_http_host_port(url: &str) -> Result<String, String> {
@@ -77,7 +54,7 @@ fn resolve_openobserve_basic_auth() -> Result<String, String> {
             "missing OpenObserve password (set OPENOBSERVE_PASSWORD or ZO_ROOT_USER_PASSWORD)"
                 .to_string()
         })?;
-    let token = base64_encode(format!("{user}:{pass}").as_bytes());
+    let token = BASE64_STANDARD.encode(format!("{user}:{pass}"));
     Ok(format!("Basic {token}"))
 }
 

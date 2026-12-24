@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 mod engine;
+mod gostring;
+mod ingest;
 mod mcp;
 mod openobserve;
 mod peers;
