@@ -20,8 +20,8 @@ use log0_core::types::severity_to_u8;
 use log0_core::wal::{self, Recovery};
 use log0_core::{
     CellValue, CompactReport, CompressionCodec, DEFAULT_MAX_SPAN_NS, Database, IngestConfig,
-    MaintenanceLock, ParsedRow, QueryOptions, QueryOutput, QueryStats, SegmentError, WalSync,
-    lock_for_serving,
+    MaintenanceLock, OutputStage, ParsedRow, QueryOptions, QueryOutput, QueryStats, SegmentError,
+    WalSync, lock_for_serving, parse_query,
 };
 use serde::{Deserialize, Serialize};
 use tokio::net::{TcpListener, UdpSocket};
@@ -278,6 +278,15 @@ async fn run_query_async(
     q: String,
     local_only: bool,
 ) -> Result<Json<QueryHttpResponse>, HttpError> {
+    /// All of them are in memory at the same time.
+    const MAX_ROWS: usize = 1_000_000;
+    if let Ok(plan) = parse_query(&q)
+        && let OutputStage::Rows { limit } = plan.stage
+        && limit > MAX_ROWS
+    {
+        let message = format!("limit is over the maximum of {MAX_ROWS}: split the query by time");
+        return Err((StatusCode::BAD_REQUEST, message));
+    }
     let fans_out = !local_only && !state.peers.is_empty();
     let (exec_q, topk_limit, rows_limit) = if fans_out {
         prepare_fanout_query(&q)

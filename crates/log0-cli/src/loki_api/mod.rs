@@ -364,12 +364,12 @@ async fn query_range_handler(
                 .ok_or_else(|| bad("end is before start"))?;
             let default_step = (span / 250).max(1_000_000_000);
             let step_ns = params.step_ns()?.unwrap_or(default_step);
-            let points = span / step_ns + 1;
-            if points > MAX_POINTS {
+            if span / step_ns >= MAX_POINTS {
                 return Err(bad(format!(
                     "over {MAX_POINTS} points per series: use a larger step or a shorter time range"
                 )));
             }
+            let points = span / step_ns + 1;
             let at = |i: usize| start + i as i64 * step_ns;
             let result = metric(&mut runner, query, start, step_ns, points as usize).await?;
             return Ok(runner.success(matrix(result, points as usize, at)));

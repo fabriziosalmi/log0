@@ -400,9 +400,15 @@ pub fn split_pipeline(input: &str) -> Result<Vec<String>, SegmentError> {
     Ok(parts)
 }
 
+/// Longest query accepted, as the cost of a query grows with its length.
+pub const MAX_QUERY_BYTES: usize = 64 * 1024;
+
 /// Parses a pipe query string:
 ///   `<filter> [| count | topk <N> <field> | histogram <interval> | limit <N>]`
 pub fn parse_query(input: &str) -> Result<QueryPlan, SegmentError> {
+    if input.len() > MAX_QUERY_BYTES {
+        return Err(SegmentError::Invalid("the query is too long".into()));
+    }
     let parts = split_pipeline(input)?;
 
     let filter_str = parts[0].trim();
@@ -422,7 +428,12 @@ pub fn parse_query(input: &str) -> Result<QueryPlan, SegmentError> {
         match stoks[0].to_ascii_lowercase().as_str() {
             "count" => stage = OutputStage::Count,
             "stats" => {
-                // Accept `stats count()` or `stats count`
+                let what: String = stoks[1..].concat();
+                if !matches!(what.to_ascii_lowercase().as_str(), "count" | "count()") {
+                    return Err(SegmentError::Invalid(
+                        "only `stats count()` is supported".into(),
+                    ));
+                }
                 stage = OutputStage::Count;
             }
             "topk" => {

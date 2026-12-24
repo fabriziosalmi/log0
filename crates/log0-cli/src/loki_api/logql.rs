@@ -4,7 +4,7 @@
 //! Parser for the part of LogQL that log0 supports. Anything else is an error: ignoring it would
 //! return wrong results.
 
-use log0_core::{CmpOp, Predicate, parse_query};
+use log0_core::{CmpOp, MAX_QUERY_BYTES, Predicate, parse_query};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
@@ -120,6 +120,9 @@ pub enum LogQl {
 
 pub fn parse(query: &str) -> Result<LogQl, String> {
     let query = query.trim();
+    if query.len() > MAX_QUERY_BYTES {
+        return Err("the query is too long".into());
+    }
     if !is_logql(query) {
         match parse_query(query) {
             Ok(plan) => {
@@ -136,6 +139,7 @@ pub fn parse(query: &str) -> Result<LogQl, String> {
     let mut p = Parser {
         rest: query,
         depth: 0,
+        operators: 0,
         ranges: Vec::new(),
     };
     let parsed = if query.starts_with('{') {
@@ -192,12 +196,18 @@ fn push_down_grouping(expr: &mut Expr, ranges: &mut [RangeCount], needed: &[Stri
             grouping,
             inner,
         } => match grouping {
+            // These keep the labels of what they select, so those needed outside too.
+            Grouping::By(labels) if matches!(op, AggOp::TopK(_) | AggOp::BottomK(_)) => {
+                let outer = needed.iter().filter(|l| !labels.contains(l));
+                let all: Vec<_> = labels.iter().chain(outer).cloned().collect();
+                push_down_grouping(inner, ranges, &all, false);
+            }
             // Adding up counts gives the same result whatever the groups in between.
             Grouping::By(labels) => {
                 let summed = *op == AggOp::Sum && matches!(**inner, Expr::Range(_));
                 push_down_grouping(inner, ranges, labels, summed);
             }
-            Grouping::Without(_) => push_down_grouping(inner, ranges, &[], false),
+            Grouping::Without(_) => push_down_grouping(inner, ranges, needed, false),
         },
     }
 }
@@ -205,6 +215,7 @@ fn push_down_grouping(expr: &mut Expr, ranges: &mut [RangeCount], needed: &[Stri
 struct Parser<'q> {
     rest: &'q str,
     depth: usize,
+    operators: usize,
     ranges: Vec<RangeCount>,
 }
 
@@ -538,6 +549,12 @@ impl<'q> Parser<'q> {
                 self.rest = before;
                 return Ok(left);
             }
+            // Unlike parentheses, a chain nests to the left without any nesting in the parser.
+            const MAX_OPERATORS: usize = 64;
+            self.operators += 1;
+            if self.operators > MAX_OPERATORS {
+                return Err(format!("the query has over {MAX_OPERATORS} operators"));
+            }
             let is_comparison = precedence == 1;
             let as_bool = is_comparison && self.eat_word("bool");
             // `^` groups to the right.
@@ -644,9 +661,13 @@ impl<'q> Parser<'q> {
             if !labels.is_empty() {
                 self.expect(",")?;
             }
+            const MAX_LABELS: usize = 32;
             let name = self.name()?;
             if !labels.contains(&name) {
                 labels.push(name);
+            }
+            if labels.len() > MAX_LABELS {
+                return Err(format!("grouping by over {MAX_LABELS} labels"));
             }
         }
         Ok(Some(if is_by {
@@ -669,6 +690,11 @@ impl<'q> Parser<'q> {
         }
         self.pipeline(&mut filters)?;
         self.expect(")")?;
+        // Each is a query of its own, and all results are in memory together.
+        const MAX_RANGES: usize = 16;
+        if self.ranges.len() == MAX_RANGES {
+            return Err(format!("the query has over {MAX_RANGES} ranges"));
+        }
         self.ranges.push(RangeCount {
             filters,
             range_ns,
@@ -857,6 +883,39 @@ mod tests {
                 right: one()
             }
         );
+    }
+
+    /// What an outer aggregation groups by must survive the inner ones that keep labels.
+    #[test]
+    fn grouping_reaches_the_range() {
+        let range = r#"count_over_time({a="b"}[1m])"#;
+        for (query, by) in [
+            ("sum by (host) (topk(2, R))", "host"),
+            ("count by (host) (bottomk by (app) (2, R))", "app host"),
+            ("sum by (host) (sum without (severity) (R))", "host"),
+            ("sum by (host) (R / 2)", "host"),
+            ("sum by (host) (max by (host, app) (R))", "host app"),
+            ("topk(2, sum by (host) (R))", "host"),
+        ] {
+            let q = metric(&query.replace('R', range));
+            assert_eq!(q.ranges[0].by.join(" "), by, "{query}");
+        }
+    }
+
+    #[test]
+    fn size_is_limited() {
+        let chain = |n: usize, term: &str| parse(&vec![term; n].join("*"));
+        assert!(chain(65, "1").is_ok() && chain(16, r#"rate({a="b"}[1m])"#).is_ok());
+        assert!(chain(66, "1").is_err() && chain(500_000, "1").is_err());
+        assert!(chain(17, r#"rate({a="b"}[1m])"#).is_err());
+        let labels = |n: usize| {
+            (0..n)
+                .map(|i| format!("l{i}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let sum = |n| parse(&format!(r#"sum by ({}) (rate({{a="b"}}[1m]))"#, labels(n)));
+        assert!(sum(32).is_ok() && sum(33).is_err());
     }
 
     #[test]

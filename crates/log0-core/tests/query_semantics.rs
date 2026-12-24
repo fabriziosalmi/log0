@@ -718,3 +718,28 @@ fn unreadable_segments_do_not_stop_the_others() {
         0
     );
 }
+
+/// Whether 7 is stored as an integer or as a float depends on the other rows of its segment.
+#[test]
+fn numeric_equality_does_not_depend_on_the_column_type() {
+    let db = TestDb::new("numeq");
+    db.ingest(b"{\"n\":7}\n{\"n\":8}\n", &IngestConfig::default());
+    db.ingest(b"{\"n\":7}\n{\"n\":1.5}\n", &IngestConfig::default());
+    for (q, count) in [
+        ("n=7", 2),
+        ("n=7.0", 2),
+        ("n!=7.0", 2),
+        ("n=7.5", 0),
+        ("n=1.5", 1),
+        ("n=seven", 0),
+    ] {
+        assert_eq!(db.count(q), count, "{q}");
+    }
+}
+
+#[test]
+fn only_known_statistics_are_accepted() {
+    assert!(log0_core::parse_query("* | stats count()").is_ok());
+    assert!(log0_core::parse_query("* | stats").is_err());
+    assert!(log0_core::parse_query("* | stats avg(latency)").is_err());
+}

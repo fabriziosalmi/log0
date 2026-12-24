@@ -26,8 +26,8 @@ pub use lifecycle::{
     count_compactable, inspect_database, prune_before,
 };
 pub use ql::{
-    CmpOp, GroupLabel, OutputStage, Predicate, QueryOutput, QueryPlan, Series, SeriesSpec,
-    parse_query, split_pipeline,
+    CmpOp, GroupLabel, MAX_QUERY_BYTES, OutputStage, Predicate, QueryOutput, QueryPlan, Series,
+    SeriesSpec, parse_query, split_pipeline,
 };
 pub use query::{Database, QueryOptions, QueryStats, RowOrder};
 pub use s3::{ArchiveReport, RemoteSegmentPointer, archive_segments_to_s3};

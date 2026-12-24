@@ -6,7 +6,7 @@
 use std::collections::BTreeSet;
 
 use log0_core::segment::EXTRA_KV;
-use log0_core::{CmpOp, Database, GroupLabel, LINE_FIELD, Predicate};
+use log0_core::{CmpOp, Database, GroupLabel, LINE_FIELD, Predicate, SegmentManifest};
 use regex::Regex;
 
 use super::STREAM_LABELS;
@@ -57,9 +57,20 @@ pub struct Fields {
 
 impl Fields {
     pub fn of(db: &Database) -> Self {
-        let columns = db.segments.iter().flat_map(|seg| &seg.manifest.columns);
-        let mut names: BTreeSet<String> = columns.map(|c| c.name.clone()).collect();
-        let has_unlisted = names.remove(EXTRA_KV);
+        let mut names = BTreeSet::new();
+        let mut has_unlisted = false;
+        for SegmentManifest {
+            columns,
+            overflow_fields,
+            overflow_fields_complete,
+            ..
+        } in db.segments.iter().map(|seg| &seg.manifest)
+        {
+            let columns = columns.iter().map(|c| &c.name);
+            names.extend(columns.chain(overflow_fields).cloned());
+            has_unlisted |= !overflow_fields_complete && names.contains(EXTRA_KV);
+            names.remove(EXTRA_KV);
+        }
         Self {
             names,
             has_unlisted,
@@ -86,9 +97,14 @@ impl Fields {
             for block in &manifest.blocks {
                 if in_range(block.min_ts_ns, block.max_ts_ns) {
                     let present = manifest.columns.iter().zip(&block.col_chunks);
-                    let present =
-                        present.filter(|(c, chunk)| chunk.is_some() && c.name != EXTRA_KV);
-                    labels.extend(present.map(|(c, _)| label_name(&c.name)));
+                    for (column, _) in present.filter(|(_, chunk)| chunk.is_some()) {
+                        if column.name == EXTRA_KV {
+                            let names = manifest.overflow_fields.iter();
+                            labels.extend(names.map(|name| label_name(name)));
+                        } else {
+                            labels.insert(label_name(&column.name));
+                        }
+                    }
                 }
             }
         }
