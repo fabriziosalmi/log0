@@ -31,7 +31,9 @@ pub use ql::{
 };
 pub use query::{Database, QueryOptions, QueryStats, RowOrder};
 pub use s3::{ArchiveReport, RemoteSegmentPointer, archive_segments_to_s3};
-pub use segment::{DecodedBlock, SegmentBuilder, SegmentError, SegmentManifest, SegmentReader};
+pub use segment::{
+    DecodedBlock, SegmentBuilder, SegmentError, SegmentManifest, SegmentReader, free_name,
+};
 pub use store::{MaintenanceLock, write_segment};
 pub use types::{CellValue, ColumnType, CompressionCodec};
 pub use wal::{Wal, WalSync};

@@ -670,3 +670,21 @@ fn substring_and_regex_queries_match_a_naive_scan() {
         assert_eq!(count(&format!("uri=~\"{re}\"")), expected, "{re}");
     }
 }
+
+/// A field whose name is taken by the envelope must not replace another field.
+#[test]
+fn renamed_fields_do_not_hide_others() {
+    let db = TestDb::new("renamed");
+    let line = br#"{"ts":"soon","ts_field":"real","ts_field_field":3,"stream":5,"extra_kv":"x"}"#;
+    db.ingest(line, &IngestConfig::default());
+    let row = db.rows("* | limit 1").remove(0);
+    for (name, value) in [
+        ("ts_field", Value::from("real")),
+        ("ts_field_field", 3.into()),
+        ("ts_field_field_field", "soon".into()),
+        ("stream_field", 5.into()),
+        ("extra_kv_field", "x".into()),
+    ] {
+        assert_eq!(row[name], value, "{name}");
+    }
+}
