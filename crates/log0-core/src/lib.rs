@@ -19,7 +19,7 @@ pub mod types;
 pub mod wal;
 
 pub use exec::{Estimate, LINE_FIELD, LINE_FIELDS, row_line};
-pub use fast_json::ParsedRow;
+pub use fast_json::{MAX_ROW_BYTES, ParsedRow};
 pub use ingest::{IngestConfig, IngestStats, Ingestor, ingest_ndjson, ingest_ndjson_reader};
 pub use lifecycle::{
     CompactReport, DEFAULT_MAX_SPAN_NS, InspectReport, PruneReport, SegmentInfo, compact_segments,
@@ -59,6 +59,7 @@ mod tests {
         let seg_root = tmp.join("segs");
         let cfg = IngestConfig {
             max_segment_rows: 100,
+            max_segment_bytes: usize::MAX,
             block_rows: 2,
             codec: CompressionCodec::Zstd,
             zstd_level: 3,

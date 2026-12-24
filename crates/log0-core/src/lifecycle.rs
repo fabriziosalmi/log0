@@ -118,16 +118,18 @@ pub fn inspect_database(db_dir: &Path) -> Result<InspectReport, SegmentError> {
 pub const DEFAULT_MAX_SPAN_NS: i64 = 24 * 3_600 * 1_000_000_000;
 
 /// Groups of segments, by index, that compaction should merge into one each: local, adjacent in
-/// time, and together within `target_rows` rows and `max_span_ns`.
+/// time, and together within `target_rows` rows, `max_span_ns`, and `max_bytes` of memory.
 fn plan_compaction<'a>(
     segments: impl Iterator<Item = &'a SegmentReader>,
     target_rows: usize,
     max_span_ns: i64,
+    max_bytes: usize,
 ) -> Vec<Vec<usize>> {
     struct Seg {
         min: i64,
         max: i64,
         rows: usize,
+        bytes: usize,
         idx: usize,
     }
     let span = |min: i64, max: i64| max.saturating_sub(min);
@@ -138,6 +140,7 @@ fn plan_compaction<'a>(
             min: s.manifest.min_ts_ns,
             max: s.manifest.max_ts_ns,
             rows: s.manifest.rows,
+            bytes: s.mem_bytes(),
             idx,
         })
         .collect();
@@ -145,18 +148,21 @@ fn plan_compaction<'a>(
 
     let mut groups = Vec::new();
     let mut group: Vec<usize> = Vec::new();
-    let (mut min, mut max, mut rows, mut widest) = (0, 0, 0, 0);
+    let (mut min, mut max, mut rows, mut bytes, mut widest) = (0, 0, 0, 0, 0);
     for s in small {
         // Segments that already exceed the span may still absorb what they overlap.
         let limit = max_span_ns.max(widest).max(span(s.min, s.max));
-        let fits = rows + s.rows <= target_rows && span(min.min(s.min), max.max(s.max)) <= limit;
+        let fits = rows + s.rows <= target_rows
+            && bytes + s.bytes <= max_bytes
+            && span(min.min(s.min), max.max(s.max)) <= limit;
         if group.is_empty() || !fits {
             groups.push(std::mem::take(&mut group));
-            (min, max, rows, widest) = (s.min, s.max, 0, 0);
+            (min, max, rows, bytes, widest) = (s.min, s.max, 0, 0, 0);
         }
         group.push(s.idx);
         (min, max) = (min.min(s.min), max.max(s.max));
         rows += s.rows;
+        bytes += s.bytes;
         widest = widest.max(span(s.min, s.max));
     }
     groups.push(group);
@@ -169,9 +175,10 @@ pub fn count_compactable(
     db: &crate::query::Database,
     target_rows: usize,
     max_span_ns: i64,
+    max_bytes: usize,
 ) -> usize {
     let segments = db.segments.iter().map(|s| s.as_ref());
-    plan_compaction(segments, target_rows, max_span_ns)
+    plan_compaction(segments, target_rows, max_span_ns, max_bytes)
         .iter()
         .map(Vec::len)
         .sum()
@@ -206,6 +213,7 @@ pub fn compact_segments(
         db.segments.iter().map(|s| s.as_ref()),
         target_rows,
         max_span_ns,
+        cfg.max_segment_bytes,
     );
     let mut first_err = None;
     for group in groups {
@@ -289,6 +297,10 @@ pub fn prune_before(db_dir: &Path, cutoff_ts_ns: i64) -> Result<PruneReport, Seg
             report.rows_removed += manifest.rows as u64;
             report.bytes_freed += dir_disk_bytes(&dir);
             report.segments_removed += 1;
+            // The rows are all in this segment. Replaying them would bring them back.
+            for id in &manifest.wal_ids {
+                wal::forget(db_dir, id)?;
+            }
             trash_segment(db_dir, &dir)?;
         } else {
             report.segments_remaining += 1;

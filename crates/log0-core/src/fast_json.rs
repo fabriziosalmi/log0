@@ -17,6 +17,20 @@ pub struct ParsedRow {
     pub fields: Vec<(String, CellValue)>,
 }
 
+/// Largest row accepted, by `ParsedRow::mem_bytes`. Its text must fit in one column chunk, also
+/// once escaped. Longer lines are binary data or a missing line break rather than logs.
+pub const MAX_ROW_BYTES: usize = 16 * 1024 * 1024;
+
+impl ParsedRow {
+    /// Memory taken by the row, roughly.
+    pub fn mem_bytes(&self) -> usize {
+        let field = |(name, value): &(String, CellValue)| {
+            size_of::<(String, CellValue)>() + name.len() + value.text_len()
+        };
+        size_of::<Self>() + self.stream.len() + self.fields.iter().map(field).sum::<usize>()
+    }
+}
+
 #[inline]
 fn skip_ws(b: &[u8], i: &mut usize) {
     while *i < b.len() && matches!(b[*i], b' ' | b'\t' | b'\r' | b'\n') {

@@ -35,6 +35,14 @@ pub enum CellValue {
 }
 
 impl CellValue {
+    /// Bytes of text held outside of the value itself.
+    pub fn text_len(&self) -> usize {
+        match self {
+            CellValue::Str(s) => s.len(),
+            _ => 0,
+        }
+    }
+
     pub fn to_lossless_string(&self) -> String {
         match self {
             CellValue::Null => String::new(),
