@@ -349,6 +349,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         } => {
             let t_open = Instant::now();
             let database = Database::open(&db)?;
+            for (dir, e) in &database.unreadable {
+                eprintln!(
+                    "WARNING: {} cannot be read, and its rows are missing below: {e}",
+                    dir.display()
+                );
+            }
             let open_ms = t_open.elapsed().as_secs_f64() * 1000.0;
 
             let t_q = Instant::now();
@@ -462,6 +468,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         s.max_ts
                     );
                 }
+                for e in &report.unreadable {
+                    println!("  UNREADABLE {e}");
+                }
             }
         }
         Commands::Compact {
@@ -509,6 +518,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 (rep.bytes_freed as f64) / (1024.0 * 1024.0),
                 rep.segments_remaining
             );
+            if rep.s3_error.is_none() && rep.s3_deletes_pending > 0 {
+                println!(
+                    "{} S3 objects are kept a few minutes for running queries; `log0 serve` will delete them",
+                    rep.s3_deletes_pending
+                );
+            }
             if let Some(e) = rep.s3_error {
                 return Err(format!(
                     "{} S3 objects of removed segments could not be deleted; run prune again to retry: {e}",

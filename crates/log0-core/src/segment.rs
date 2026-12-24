@@ -92,6 +92,13 @@ pub struct SegmentManifest {
     pub wal_ids: Vec<String>,
 }
 
+impl SegmentManifest {
+    pub(crate) fn read(seg_dir: &Path) -> Result<Self, SegmentError> {
+        let raw = fs::read(seg_dir.join("manifest.json"))?;
+        Ok(serde_json::from_slice(&raw)?)
+    }
+}
+
 /// Column holding, as a JSON object, the fields beyond the per-segment column limit.
 pub const EXTRA_KV: &str = "extra_kv";
 
@@ -877,8 +884,7 @@ pub(crate) fn manifest_modified(seg_dir: &Path) -> Option<SystemTime> {
 impl SegmentReader {
     pub fn open(seg_dir: &Path) -> Result<Self, SegmentError> {
         let modified = manifest_modified(seg_dir);
-        let raw = fs::read(seg_dir.join("manifest.json"))?;
-        let mut manifest: SegmentManifest = serde_json::from_slice(&raw)?;
+        let mut manifest = SegmentManifest::read(seg_dir)?;
         if manifest.version != 2 {
             return Err(SegmentError::Invalid(format!(
                 "unsupported l0seg version {}",
@@ -901,10 +907,9 @@ impl SegmentReader {
             let ptr: RemoteSegmentPointer = serde_json::from_slice(&ptr_raw)?;
             DataBackend::RemoteS3(std::sync::Arc::new(S3ObjectHandle::new(ptr)?))
         } else {
-            return Err(SegmentError::Invalid(format!(
-                "segment {} has neither data.l0b nor remote.json",
-                seg_dir.display()
-            )));
+            // Also the case of a segment that is being removed.
+            let e = "segment has neither data.l0b nor remote.json";
+            return Err(std::io::Error::new(std::io::ErrorKind::NotFound, e).into());
         };
         let idx_bytes = fs::read(seg_dir.join("index.l0i"))?;
 

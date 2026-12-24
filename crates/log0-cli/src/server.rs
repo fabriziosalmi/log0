@@ -21,12 +21,13 @@ use log0_core::wal::{self, Recovery};
 use log0_core::{
     CellValue, CompactReport, CompressionCodec, DEFAULT_MAX_SPAN_NS, Database, IngestConfig,
     MaintenanceLock, ParsedRow, QueryOptions, QueryOutput, QueryStats, SegmentError, WalSync,
+    lock_for_serving,
 };
 use serde::{Deserialize, Serialize};
 use tokio::net::{TcpListener, UdpSocket};
 
 use crate::engine::{
-    Batch, Buffer, Compactor, IngestQueue, Metrics, Store, lock_for_serving, run_auto_compaction,
+    Batch, Buffer, Compactor, IngestQueue, Metrics, Store, run_auto_compaction, run_cleanup,
     run_retention,
 };
 pub use crate::peers::PeerCall;
@@ -85,7 +86,7 @@ async fn health() -> &'static str {
 }
 
 async fn metrics_handler(State(state): State<Arc<AppState>>) -> String {
-    let segs = state.store.snapshot().segments.len();
+    let db = state.store.snapshot();
     format!(
         "# TYPE log0_ingested_rows_total counter\n\
          log0_ingested_rows_total {}\n\
@@ -97,6 +98,8 @@ async fn metrics_handler(State(state): State<Arc<AppState>>) -> String {
          log0_compactions_total {}\n\
          # TYPE log0_segments_active gauge\n\
          log0_segments_active {}\n\
+         # TYPE log0_segments_unreadable gauge\n\
+         log0_segments_unreadable {}\n\
          # TYPE log0_queries_total counter\n\
          log0_queries_total {}\n\
          # TYPE log0_query_blocks_scanned_total counter\n\
@@ -119,7 +122,8 @@ async fn metrics_handler(State(state): State<Arc<AppState>>) -> String {
         state.metrics.ingested_bytes.load(Ordering::Relaxed),
         state.metrics.flushed_segments.load(Ordering::Relaxed),
         state.metrics.compactions_total.load(Ordering::Relaxed),
-        segs,
+        db.segments.len(),
+        db.unreadable.len(),
         state.metrics.queries_total.load(Ordering::Relaxed),
         state.metrics.blocks_scanned.load(Ordering::Relaxed),
         state.metrics.blocks_pruned.load(Ordering::Relaxed),
@@ -461,7 +465,12 @@ async fn receive_syslog(
 
 pub fn run_serve(cfg: ServeConfig) -> Result<(), Box<dyn std::error::Error>> {
     fs::create_dir_all(&cfg.db_dir)?;
-    let _serving = lock_for_serving(&cfg.db_dir)?;
+    let _serving = lock_for_serving(&cfg.db_dir)?.ok_or_else(|| {
+        format!(
+            "{} is already served by another log0 process",
+            cfg.db_dir.display()
+        )
+    })?;
     // Completes what a crash left halfway before serving.
     drop(MaintenanceLock::acquire(&cfg.db_dir)?);
     let ingest_cfg = |max_segment_rows| IngestConfig {
@@ -556,6 +565,8 @@ pub fn run_serve(cfg: ServeConfig) -> Result<(), Box<dyn std::error::Error>> {
             .retention
             .map(|r| tokio::spawn(run_retention(state.store.clone(), r)));
 
+        let cleanup_task = Some(tokio::spawn(run_cleanup(state.store.clone())));
+
         let app = Router::new()
             .route("/health", get(health))
             .route("/metrics", get(metrics_handler))
@@ -586,7 +597,7 @@ pub fn run_serve(cfg: ServeConfig) -> Result<(), Box<dyn std::error::Error>> {
 
         // The writer flushes its last segment once every sender is gone, including those held by
         // background tasks.
-        for task in [syslog_task, compaction_task, retention_task]
+        for task in [syslog_task, compaction_task, retention_task, cleanup_task]
             .into_iter()
             .flatten()
         {

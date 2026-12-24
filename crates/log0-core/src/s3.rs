@@ -4,7 +4,7 @@
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::segment::{SegmentError, SegmentManifest};
-use crate::store::{MaintenanceLock, dir_name, list_segment_dirs, write_atomic};
+use crate::store::{MaintenanceLock, dir_name, list_segment_dirs, sync_dir, write_atomic};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -50,13 +50,24 @@ impl RemoteSegmentPointer {
     }
 }
 
+/// Where the data of an archived segment is.
+pub(crate) const REMOTE: &str = "remote.json";
+/// The same, while the upload may be incomplete. The local copy is the valid one.
+const UPLOADING: &str = "uploading.json";
+
+/// The file naming the S3 object that belongs to a segment, if there may be one.
+pub(crate) fn remote_pointer(seg_dir: &Path) -> Option<PathBuf> {
+    let paths = [REMOTE, UPLOADING].map(|name| seg_dir.join(name));
+    paths.into_iter().find(|p| p.exists())
+}
+
 /// Deletes the S3 object of the offloaded segment in `seg_dir`, if it is one. An object that is
 /// already gone is not an error.
 pub(crate) fn delete_remote_data(seg_dir: &Path) -> Result<(), SegmentError> {
-    let raw = match fs::read(seg_dir.join("remote.json")) {
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-        raw => raw?,
+    let Some(pointer) = remote_pointer(seg_dir) else {
+        return Ok(());
     };
+    let raw = fs::read(pointer)?;
     let pointer: RemoteSegmentPointer = serde_json::from_slice(&raw)?;
     let host_port = parse_http_host_port(&pointer.endpoint)?;
     let creds = S3Credentials::from_env()?;
@@ -190,9 +201,10 @@ pub fn archive_segments_to_s3(
     // Directory names do not reflect age once segments have been compacted: order by time.
     let mut seg_dirs = Vec::new();
     for dir in list_segment_dirs(db_dir)? {
-        let manifest: SegmentManifest =
-            serde_json::from_slice(&fs::read(dir.join("manifest.json"))?)?;
-        seg_dirs.push((manifest.max_ts_ns, dir));
+        // `Database` reports those that cannot be read.
+        if let Ok(manifest) = SegmentManifest::read(&dir) {
+            seg_dirs.push((manifest.max_ts_ns, dir));
+        }
     }
     seg_dirs.sort();
 
@@ -206,12 +218,8 @@ pub fn archive_segments_to_s3(
 
     for (_, seg_dir) in seg_dirs.into_iter().take(eligible_count) {
         let data_path = seg_dir.join("data.l0b");
-        let remote_path = seg_dir.join("remote.json");
-        if !data_path.exists() || remote_path.exists() {
-            // Uploaded by a run that stopped before removing the local copy.
-            if data_path.exists() {
-                fs::remove_file(&data_path)?;
-            }
+        let remote_path = seg_dir.join(REMOTE);
+        if remote_path.exists() {
             skipped += 1;
             continue;
         }
@@ -229,14 +237,19 @@ pub fn archive_segments_to_s3(
             data_bytes,
         };
 
-        // 1. Upload data.l0b with SigV4 content SHA-256 verification.
+        // 1. Record where the object goes, so that it can be deleted whatever happens next.
+        let uploading_path = seg_dir.join(UPLOADING);
+        write_atomic(&uploading_path, &serde_json::to_vec_pretty(&pointer)?)?;
+
+        // 2. Upload data.l0b with SigV4 content SHA-256 verification.
         let path = pointer.uri_path();
         s3_http_request(&host_port, region, &creds, "PUT", &path, None, &payload)?;
 
-        // 2. Atomically write remote.json with fsync.
-        write_atomic(&remote_path, &serde_json::to_vec_pretty(&pointer)?)?;
+        // 3. The object is complete: refer to it.
+        fs::rename(&uploading_path, &remote_path)?;
+        sync_dir(&seg_dir)?;
 
-        // 3. Remove local data.l0b (manifest.json + index.l0i remain local).
+        // 4. Remove local data.l0b (manifest.json + index.l0i remain local).
         fs::remove_file(&data_path)?;
         archived += 1;
         freed = freed.saturating_add(data_bytes);

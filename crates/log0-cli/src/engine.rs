@@ -4,15 +4,14 @@
 //! The storage side of `log0 serve`: the segments being served, the buffer of rows on their way
 //! to a segment, and background compaction.
 
-use std::fs::{File, TryLockError};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use log0_core::{
     CompactReport, Database, IngestConfig, ParsedRow, SegmentBuilder, SegmentError, Wal, WalSync,
-    compact_segments, count_compactable, prune_before, wal, write_segment,
+    compact_segments, count_compactable, empty_trash, prune_before, wal, write_segment,
 };
 use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -42,25 +41,6 @@ impl Metrics {
     }
 }
 
-/// Keeps other `log0 serve` processes away from the write-ahead log of `db_dir`. Held until the
-/// returned file is dropped.
-pub fn lock_for_serving(db_dir: &Path) -> Result<File, Box<dyn std::error::Error>> {
-    let file = File::options()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(db_dir.join("serve.lock"))?;
-    match file.try_lock() {
-        Ok(()) => Ok(file),
-        Err(TryLockError::WouldBlock) => Err(format!(
-            "{} is already served by another log0 process",
-            db_dir.display()
-        )
-        .into()),
-        Err(TryLockError::Error(e)) => Err(e.into()),
-    }
-}
-
 /// The segments being served. Queries work on a snapshot, so they neither block nor are blocked
 /// by flushes and compactions.
 pub struct Store {
@@ -72,8 +52,10 @@ pub struct Store {
 
 impl Store {
     pub fn open(dir: PathBuf) -> Result<Self, SegmentError> {
+        let db = Database::open(&dir)?;
+        report_unreadable(&Database::default(), &db);
         Ok(Self {
-            current: RwLock::new(Arc::new(Database::open(&dir)?)),
+            current: RwLock::new(Arc::new(db)),
             refreshing: Mutex::new(()),
             dir,
         })
@@ -92,9 +74,23 @@ impl Store {
             .refreshing
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let next = Arc::new(self.snapshot().refreshed(&self.dir)?);
+        let current = self.snapshot();
+        let next = Arc::new(current.refreshed(&self.dir)?);
+        report_unreadable(&current, &next);
         *self.current.write().unwrap_or_else(PoisonError::into_inner) = next;
         Ok(())
+    }
+}
+
+/// Logs the segments that were readable in `old`, or not there.
+fn report_unreadable(old: &Database, new: &Database) {
+    for (dir, e) in &new.unreadable {
+        if !old.unreadable.iter().any(|(known, _)| known == dir) {
+            eprintln!(
+                "[log0 serve] WARNING: {} cannot be read, and its rows are missing from results: {e}",
+                dir.display()
+            );
+        }
     }
 }
 
@@ -150,6 +146,23 @@ pub async fn run_auto_compaction(
     }
 }
 
+/// Deletes the S3 objects of segments that were removed, once no query can need them.
+pub async fn run_cleanup(store: Arc<Store>) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let store = store.clone();
+        let res = tokio::task::spawn_blocking(move || empty_trash(&store.dir)).await;
+        let error = match res {
+            Ok(Ok(trash)) => trash.error,
+            Ok(Err(e)) => Some(e),
+            Err(_) => None,
+        };
+        if let Some(e) = error {
+            eprintln!("[log0 serve] cannot delete the S3 objects of removed segments: {e}");
+        }
+    }
+}
+
 /// Drops segments once all their rows are older than `retention`.
 pub async fn run_retention(store: Arc<Store>, retention: Duration) {
     // Often enough to be exact to 1%, without scanning needlessly.
@@ -165,12 +178,6 @@ pub async fn run_retention(store: Arc<Store>, retention: Duration) {
                     rep.segments_removed, rep.rows_removed
                 );
                 store.refresh()?;
-            }
-            if let Some(e) = rep.s3_error {
-                eprintln!(
-                    "[log0 serve] retention: {} S3 objects still to delete: {e}",
-                    rep.s3_deletes_pending
-                );
             }
             Ok::<_, SegmentError>(())
         })

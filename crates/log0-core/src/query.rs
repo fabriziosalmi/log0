@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -105,6 +105,9 @@ fn truncate_keeping_ties<T>(entries: &mut Vec<(T, u64)>, k: usize) {
 #[derive(Clone, Default)]
 pub struct Database {
     pub segments: Vec<Arc<SegmentReader>>,
+    /// Segments that cannot be opened, with the reason. Their rows are missing from every
+    /// result, so callers must tell the user.
+    pub unreadable: Vec<(PathBuf, String)>,
 }
 
 impl Database {
@@ -126,21 +129,39 @@ impl Database {
         };
         let mut attempts = 0;
         loop {
-            let opened: Result<Vec<_>, SegmentError> = list_segment_dirs(root_dir)?
-                .par_iter()
-                .map(|dir| match reusable(dir) {
+            let opened: Vec<_> = list_segment_dirs(root_dir)?
+                .into_par_iter()
+                .map(|dir| match reusable(&dir) {
                     Some(seg) => Ok(seg),
-                    None => SegmentReader::open(dir).map(Arc::new),
+                    None => SegmentReader::open(&dir)
+                        .map(Arc::new)
+                        .map_err(|e| (dir, e)),
                 })
                 .collect();
-            match opened {
-                Ok(segments) => return Ok(Self { segments }),
-                // Another process removed a segment after it was listed: list again.
-                Err(SegmentError::Io(e)) if e.kind() == ErrorKind::NotFound && attempts < 50 => {
-                    attempts += 1;
+            // Another process removed or archived a segment after it was listed: list again. A
+            // file that is really missing stays so.
+            let changed = |res: &Result<_, (PathBuf, SegmentError)>| match res {
+                Err((dir, SegmentError::Io(e))) if e.kind() == ErrorKind::NotFound => {
+                    attempts < if dir.exists() { 3 } else { 50 }
                 }
-                Err(e) => return Err(e),
+                _ => false,
+            };
+            if opened.iter().any(changed) {
+                attempts += 1;
+                continue;
             }
+            let mut db = Self::default();
+            for res in opened {
+                match res {
+                    Ok(segment) => db.segments.push(segment),
+                    // Too many open files, for example, says nothing about the segment.
+                    Err((_, SegmentError::Io(e))) if e.kind() != ErrorKind::NotFound => {
+                        return Err(e.into());
+                    }
+                    Err((dir, e)) => db.unreadable.push((dir, e.to_string())),
+                }
+            }
+            return Ok(db);
         }
     }
 
