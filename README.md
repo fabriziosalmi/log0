@@ -98,7 +98,7 @@ Grafana and `logcli` use LogQL. `log0` supports stream selectors, line filters, 
 - **Trade durability for speed** with `--wal-sync os` (safe if the process crashes, not on power failure) or `--wal-sync off`. With the default, `always`, shippers that send one request at a time gain the most from larger batches.
 - **Delete old data** with `log0 serve --retention 30d`, or once with `log0 prune --db ./my-logs --older-than 30d`. Objects archived to S3 are deleted too, five minutes later while `serve` is running, so that queries in progress can finish. Whole segments are dropped, so some rows stay a little longer.
 - **One `serve` per directory**, but `log0 ingest`, `compact`, `prune`, `archive`, and `query` can run next to it. New rows become visible to queries, also in `serve`, within `--flush-secs`.
-- **Limits.** One request may take up to 512 MiB of memory once parsed, or it gets a 413, and one row up to 16 MiB. Requests wait when those in progress reach the total. Normal shippers stay far below this, but several of the largest requests at once can bring `serve` to about 4 GB, so give it that much if you do not trust the clients.
+- **Limits.** One request may take up to 512 MiB of memory once parsed, or it gets a 413, and one row up to 16 MiB. Requests wait when those in progress reach the total. Requests of more than about 16 MiB are processed one at a time. Normal shippers stay far below this, but many of the largest requests at once brought `serve` to 3.3 GB in tests, so the systemd unit and the Helm chart allow 4 GB.
 - **A damaged segment does not stop the rest.** Queries skip it with a warning, and `log0_segments_unreadable` in `/metrics` counts it.
 
 To follow a file without a shipper, use `tail -F app.log | log0 ingest --db ./my-logs -`.
@@ -133,7 +133,7 @@ cargo build --release -p log0-cli
 ### Production Deployment Assets
 
 - **systemd (hardened)**: [deploy/systemd/log0.service](deploy/systemd/log0.service)
-- **Kubernetes / Helm**: [deploy/helm/log0/](deploy/helm/log0/)
+- **Kubernetes / Helm**: [deploy/helm/log0/](deploy/helm/log0/). No image is published yet: build it as above, push it to your registry, and set `image.repository` and `image.tag`.
 - **Homebrew formula**: [deploy/homebrew/log0.rb](deploy/homebrew/log0.rb)
 - **OpenObserve bidirectional stack**: [examples/openobserve-stack/](examples/openobserve-stack/) (`log0 serve` OpenObserve-compatible ingestion + `log0 export` with `zstd` to OpenObserve `/_multi`)
 
