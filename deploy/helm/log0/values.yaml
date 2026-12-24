@@ -1,7 +1,7 @@
 # Not published yet: build the Dockerfile, push it to your registry, and set it here.
 image:
   repository: ghcr.io/fabriziosalmi/log0
-  tag: "1.0.0"
+  tag: "1.1.0"
   pullPolicy: IfNotPresent
 
 service:

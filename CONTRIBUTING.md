@@ -4,7 +4,7 @@ Thank you for your interest in contributing to `log0`.
 
 ## Prerequisites
 
-- Rust stable toolchain (Edition 2024, Rust 1.85+) with `rustfmt` and `clippy`
+- Rust stable toolchain (Edition 2024, Rust 1.89+) with `rustfmt` and `clippy`
 - Optional for integration tests: Docker (Grafana Compose stack and Garage S3 tests) and Python 3.10+
 
 ## Development Workflow
