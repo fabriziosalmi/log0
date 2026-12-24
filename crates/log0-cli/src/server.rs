@@ -34,6 +34,7 @@ use crate::peers::{
     PeerFailure, merge_query_outputs, normalize_peer_addr, prepare_fanout_query, query_peer_http,
 };
 use crate::{ingest, loki_api};
+use ingest::{Admission, MAX_BODY_BYTES};
 
 pub struct ServeConfig {
     pub db_dir: PathBuf,
@@ -58,6 +59,7 @@ pub struct AppState {
     store: Arc<Store>,
     compactor: Arc<Compactor>,
     pub ingest: IngestQueue,
+    pub admission: Arc<Admission>,
     pub metrics: Arc<Metrics>,
     peers: Vec<String>,
     peer_timeout: Duration,
@@ -411,21 +413,33 @@ fn parse_syslog_line(raw: &str) -> ParsedRow {
 }
 
 /// Stores syslog datagrams. Senders get no answer, so rows the server cannot store are lost.
-async fn receive_syslog(sock: UdpSocket, ingest: IngestQueue, metrics: Arc<Metrics>) {
-    const MAX_DATAGRAMS: usize = 1024;
+async fn receive_syslog(
+    sock: UdpSocket,
+    ingest: IngestQueue,
+    admission: Arc<Admission>,
+    metrics: Arc<Metrics>,
+) {
+    const MAX_BATCH_BYTES: usize = 4 * 1024 * 1024;
     let mut buf = vec![0u8; 65_535];
     loop {
         let mut received = sock.recv_from(&mut buf).await;
         let mut rows = Vec::new();
         let mut bytes = 0;
+        let mut mem_bytes = 0;
         // Takes everything that is waiting, so that a burst is written to disk in one go.
-        for _ in 0..MAX_DATAGRAMS {
+        loop {
             match received {
                 Ok((n, _)) => {
                     bytes += n;
                     let text = String::from_utf8_lossy(&buf[..n]);
                     let lines = text.lines().filter(|l| !l.trim().is_empty());
-                    rows.extend(lines.map(parse_syslog_line));
+                    for row in lines.map(parse_syslog_line) {
+                        mem_bytes += row.mem_bytes();
+                        rows.push(row);
+                    }
+                    if mem_bytes >= MAX_BATCH_BYTES {
+                        break;
+                    }
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                 Err(e) => {
@@ -436,7 +450,8 @@ async fn receive_syslog(sock: UdpSocket, ingest: IngestQueue, metrics: Arc<Metri
             }
             received = sock.try_recv_from(&mut buf);
         }
-        let batch = Batch::new(rows);
+        let mut batch = Batch::new(rows);
+        batch.permit = Some(admission.rows(batch.mem_bytes()).await);
         let count = batch.len();
         // The socket buffer is small: keep reading while the batch is written.
         if ingest.store_unacknowledged(batch).await.is_ok() {
@@ -482,6 +497,7 @@ pub fn run_serve(cfg: ServeConfig) -> Result<(), Box<dyn std::error::Error>> {
         let buffer = Buffer::new(store.clone(), metrics.clone(), buffer_cfg, cfg.wal_sync)?;
         let (ingest, writer) = buffer.spawn(Duration::from_secs(cfg.flush_secs.max(1)));
 
+        let admission = Arc::new(Admission::new());
         let mut syslog_task = None;
         if let Some(udp_addr) = cfg.syslog_udp {
             let sock = UdpSocket::bind(&udp_addr).await?;
@@ -489,6 +505,7 @@ pub fn run_serve(cfg: ServeConfig) -> Result<(), Box<dyn std::error::Error>> {
             syslog_task = Some(tokio::spawn(receive_syslog(
                 sock,
                 ingest.clone(),
+                admission.clone(),
                 metrics.clone(),
             )));
         }
@@ -517,6 +534,7 @@ pub fn run_serve(cfg: ServeConfig) -> Result<(), Box<dyn std::error::Error>> {
                 ingest: ingest_cfg(cfg.compact_target_rows),
             }),
             ingest: ingest.clone(),
+            admission,
             metrics,
             peers,
             peer_timeout: Duration::from_millis(cfg.peer_timeout_ms),
@@ -551,7 +569,7 @@ pub fn run_serve(cfg: ServeConfig) -> Result<(), Box<dyn std::error::Error>> {
                 state.clone(),
                 bearer_auth_middleware,
             ))
-            .layer(DefaultBodyLimit::max(32 * 1024 * 1024))
+            .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
             .with_state(state);
 
         let listener = TcpListener::bind(&cfg.listen_addr).await?;

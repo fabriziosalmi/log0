@@ -14,7 +14,7 @@ use log0_core::{
     CompactReport, Database, IngestConfig, ParsedRow, SegmentBuilder, SegmentError, Wal, WalSync,
     compact_segments, count_compactable, prune_before, wal, write_segment,
 };
-use tokio::sync::{Semaphore, SemaphorePermit, mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 #[derive(Default)]
@@ -186,12 +186,25 @@ pub async fn run_retention(store: Arc<Store>, retention: Duration) {
 pub struct Batch {
     rows: Vec<ParsedRow>,
     frame: Vec<u8>,
+    bytes: usize,
+    /// The share of memory that the rows take until they are in the buffer.
+    pub permit: Option<OwnedSemaphorePermit>,
 }
 
 impl Batch {
     pub fn new(rows: Vec<ParsedRow>) -> Self {
         let frame = wal::encode_frame(&rows);
-        Self { rows, frame }
+        Self {
+            bytes: rows.iter().map(ParsedRow::mem_bytes).sum(),
+            rows,
+            frame,
+            permit: None,
+        }
+    }
+
+    /// Memory taken by the rows, roughly.
+    pub fn mem_bytes(&self) -> usize {
+        self.bytes
     }
 
     pub fn len(&self) -> usize {
@@ -210,20 +223,9 @@ enum Msg {
 #[derive(Clone)]
 pub struct IngestQueue {
     tx: mpsc::Sender<Msg>,
-    /// KiB of request bodies being processed.
-    in_flight: Arc<Semaphore>,
 }
 
 impl IngestQueue {
-    const MAX_IN_FLIGHT_KIB: u32 = 128 * 1024;
-
-    /// Waits until a body of `bytes` fits in the memory set aside for ingestion.
-    pub async fn reserve(&self, bytes: usize) -> Option<SemaphorePermit<'_>> {
-        let kib = u32::try_from(bytes / 1024 + 1).unwrap_or(u32::MAX);
-        let kib = kib.min(Self::MAX_IN_FLIGHT_KIB);
-        self.in_flight.acquire_many(kib).await.ok()
-    }
-
     /// Returns once the rows survive a crash.
     pub async fn store(&self, batch: Batch) -> Result<(), String> {
         if batch.rows.is_empty() {
@@ -294,10 +296,7 @@ impl Buffer {
     pub fn spawn(mut self, flush_every: Duration) -> (IngestQueue, JoinHandle<()>) {
         const MAX_GROUP: usize = 64;
         let (tx, mut rx) = mpsc::channel(MAX_GROUP);
-        let queue = IngestQueue {
-            tx,
-            in_flight: Arc::new(Semaphore::new(IngestQueue::MAX_IN_FLIGHT_KIB as usize)),
-        };
+        let queue = IngestQueue { tx };
         let writer = tokio::spawn(async move {
             let mut ticker = tokio::time::interval(flush_every);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

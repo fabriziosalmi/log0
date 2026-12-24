@@ -5,7 +5,6 @@
 
 use std::sync::Arc;
 
-use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, header};
 use axum::response::{IntoResponse, Response};
@@ -15,13 +14,14 @@ use log0_core::types::severity_to_u8;
 use log0_core::{CellValue, ParsedRow};
 use serde_json::{Map, Value};
 
+use super::admission::{Body, Budget};
 use super::{content_type_has, protobuf, submit};
 use crate::server::{AppState, HttpError, now_ns};
 
 pub async fn logs_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Result<Response, HttpError> {
     let is_protobuf = content_type_has(&headers, "protobuf");
     let parse = if is_protobuf {
@@ -172,7 +172,8 @@ fn json_any_value(v: &Value) -> Value {
     }
 }
 
-fn parse_json(body: &[u8]) -> Result<Vec<ParsedRow>, String> {
+fn parse_json(body: &[u8], budget: &Budget) -> Result<Vec<ParsedRow>, String> {
+    budget.spend_json(body)?;
     let root: Value =
         serde_json::from_slice(body).map_err(|e| format!("invalid OTLP JSON: {e}"))?;
     let mut rows = Vec::new();
@@ -206,7 +207,7 @@ fn parse_json(body: &[u8]) -> Result<Vec<ParsedRow>, String> {
                     span_id: string(r, "spanId"),
                     event_name: string(r, "eventName"),
                 };
-                rows.push(record.into_row(&origin));
+                rows.push(budget.accept(record.into_row(&origin))?);
             }
         }
     }
@@ -222,7 +223,8 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn proto_any_value(message: &[u8], depth: usize) -> Result<Value, String> {
+fn proto_any_value(message: &[u8], depth: usize, budget: &Budget) -> Result<Value, String> {
+    budget.spend(size_of::<Value>())?;
     if depth == MAX_DEPTH {
         return Err("OTLP value nested too deeply".into());
     }
@@ -236,7 +238,7 @@ fn proto_any_value(message: &[u8], depth: usize) -> Result<Value, String> {
             5 => {
                 let mut array = Vec::new();
                 protobuf::read_message(value.bytes(), |_, value| {
-                    array.push(proto_any_value(value.bytes(), depth + 1)?);
+                    array.push(proto_any_value(value.bytes(), depth + 1, budget)?);
                     Ok(())
                 })?;
                 array.into()
@@ -244,7 +246,7 @@ fn proto_any_value(message: &[u8], depth: usize) -> Result<Value, String> {
             6 => {
                 let mut map = Map::new();
                 protobuf::read_message(value.bytes(), |_, value| {
-                    let (k, v) = proto_key_value(value.bytes(), depth + 1)?;
+                    let (k, v) = proto_key_value(value.bytes(), depth + 1, budget)?;
                     map.insert(k, v);
                     Ok(())
                 })?;
@@ -258,12 +260,17 @@ fn proto_any_value(message: &[u8], depth: usize) -> Result<Value, String> {
     Ok(out)
 }
 
-fn proto_key_value(message: &[u8], depth: usize) -> Result<(String, Value), String> {
+fn proto_key_value(
+    message: &[u8],
+    depth: usize,
+    budget: &Budget,
+) -> Result<(String, Value), String> {
+    budget.spend(size_of::<(String, Value)>())?;
     let mut pair = (String::new(), Value::Null);
     protobuf::read_message(message, |field, value| {
         match field {
             1 => pair.0 = value.string(),
-            2 => pair.1 = proto_any_value(value.bytes(), depth)?,
+            2 => pair.1 = proto_any_value(value.bytes(), depth, budget)?,
             _ => {}
         }
         Ok(())
@@ -271,15 +278,18 @@ fn proto_key_value(message: &[u8], depth: usize) -> Result<(String, Value), Stri
     Ok(pair)
 }
 
-fn proto_record(message: &[u8]) -> Result<Record, String> {
+fn proto_record(message: &[u8], budget: &Budget) -> Result<Record, String> {
+    budget.spend(size_of::<Record>())?;
     let mut record = Record::default();
     protobuf::read_message(message, |field, value| {
         match field {
             1 => record.time_ns = value.int() as i64,
             2 => record.severity_number = value.int(),
             3 => record.severity_text = value.string(),
-            5 => record.body = proto_any_value(value.bytes(), 0)?,
-            6 => record.attributes.push(proto_key_value(value.bytes(), 0)?),
+            5 => record.body = proto_any_value(value.bytes(), 0, budget)?,
+            6 => record
+                .attributes
+                .push(proto_key_value(value.bytes(), 0, budget)?),
             9 => record.trace_id = hex(value.bytes()),
             10 => record.span_id = hex(value.bytes()),
             11 => record.observed_ns = value.int() as i64,
@@ -291,7 +301,7 @@ fn proto_record(message: &[u8]) -> Result<Record, String> {
     Ok(record)
 }
 
-fn parse_protobuf(body: &[u8]) -> Result<Vec<ParsedRow>, String> {
+fn parse_protobuf(body: &[u8], budget: &Budget) -> Result<Vec<ParsedRow>, String> {
     let mut rows = Vec::new();
     protobuf::read_message(body, |field, resource_logs| {
         if field != 1 {
@@ -304,11 +314,16 @@ fn parse_protobuf(body: &[u8]) -> Result<Vec<ParsedRow>, String> {
             match field {
                 1 => protobuf::read_message(value.bytes(), |field, value| {
                     if field == 1 {
-                        resource.attributes.push(proto_key_value(value.bytes(), 0)?);
+                        resource
+                            .attributes
+                            .push(proto_key_value(value.bytes(), 0, budget)?);
                     }
                     Ok(())
                 })?,
-                2 => scopes.push(value.bytes()),
+                2 => {
+                    budget.spend(size_of::<&[u8]>())?;
+                    scopes.push(value.bytes());
+                }
                 _ => {}
             }
             Ok(())
@@ -323,19 +338,21 @@ fn parse_protobuf(body: &[u8]) -> Result<Vec<ParsedRow>, String> {
                         protobuf::read_message(value.bytes(), |field, value| {
                             match field {
                                 1 => name = value.string(),
-                                3 => attributes.push(proto_key_value(value.bytes(), 0)?),
+                                3 => attributes.push(proto_key_value(value.bytes(), 0, budget)?),
                                 _ => {}
                             }
                             Ok(())
                         })?;
                         origin = scoped(&resource, &name, attributes);
                     }
-                    2 => records.push(proto_record(value.bytes())?),
+                    2 => records.push(proto_record(value.bytes(), budget)?),
                     _ => {}
                 }
                 Ok(())
             })?;
-            rows.extend(records.into_iter().map(|r| r.into_row(&origin)));
+            for record in records {
+                rows.push(budget.accept(record.into_row(&origin))?);
+            }
         }
         Ok(())
     })
@@ -425,8 +442,8 @@ mod tests {
         ]
         .map(|(k, v)| (k.to_string(), v));
         for rows in [
-            parse_protobuf(&body).unwrap(),
-            parse_json(json.to_string().as_bytes()).unwrap(),
+            parse_protobuf(&body, &Budget::new()).unwrap(),
+            parse_json(json.to_string().as_bytes(), &Budget::new()).unwrap(),
         ] {
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].ts_ns, 1_767_225_600_000_000_001);
@@ -441,7 +458,7 @@ mod tests {
             let body = serde_json::json!({
                 "resourceLogs": [{ "scopeLogs": [{ "logRecords": [record] }] }]
             });
-            parse_json(body.to_string().as_bytes()).unwrap()[0].severity
+            parse_json(body.to_string().as_bytes(), &Budget::new()).unwrap()[0].severity
         };
         assert_eq!(severity(serde_json::json!({ "severityText": "WARN" })), 4);
         assert_eq!(severity(serde_json::json!({ "severityNumber": 1 })), 1);
@@ -453,6 +470,31 @@ mod tests {
         }
         let record = message(2, &[message(5, &[value])]);
         let body = message(1, &[message(2, &[record])]);
-        assert!(parse_protobuf(&body).unwrap_err().contains("deeply"));
+        assert!(
+            parse_protobuf(&body, &Budget::new())
+                .unwrap_err()
+                .contains("deeply")
+        );
+    }
+
+    /// Attributes shared by many records, and messages of two bytes, make small bodies large.
+    #[test]
+    fn amplification_is_limited() {
+        let shared = attribute(1, "k", bytes(1, &[b'x'; 10_000]));
+        let scope = message(2, &vec![message(2, &[]); 10_000]);
+        let body = message(1, &[message(1, &[shared]), scope]);
+        assert!(body.len() < 40_000);
+        let budget = Budget::of(10 << 20);
+        assert!(parse_protobuf(&body, &budget).is_err() && budget.is_exceeded());
+        let budget = Budget::of(200 << 20);
+        assert_eq!(parse_protobuf(&body, &budget).unwrap().len(), 10_000);
+
+        let budget = Budget::of(1 << 20);
+        let empty_values = message(
+            6,
+            &[message(2, &[message(5, &vec![message(1, &[]); 100_000])])],
+        );
+        let body = message(1, &[message(2, &[message(2, &[empty_values])])]);
+        assert!(parse_protobuf(&body, &budget).is_err() && budget.is_exceeded());
     }
 }

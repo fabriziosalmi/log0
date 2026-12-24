@@ -24,10 +24,11 @@ pub const MAX_ROW_BYTES: usize = 16 * 1024 * 1024;
 impl ParsedRow {
     /// Memory taken by the row, roughly.
     pub fn mem_bytes(&self) -> usize {
-        let field = |(name, value): &(String, CellValue)| {
-            size_of::<(String, CellValue)>() + name.len() + value.text_len()
-        };
-        size_of::<Self>() + self.stream.len() + self.fields.iter().map(field).sum::<usize>()
+        let field = |(name, value): &(String, CellValue)| name.len() + value.text_len();
+        size_of::<Self>()
+            + self.stream.len()
+            + self.fields.capacity() * size_of::<(String, CellValue)>()
+            + self.fields.iter().map(field).sum::<usize>()
     }
 }
 
@@ -243,7 +244,7 @@ fn try_parse_flat(s: &str) -> Option<ParsedRow> {
     let mut ts_ns: Option<i64> = None;
     let mut stream = String::new();
     let mut severity: Option<u8> = None;
-    let mut fields: Vec<(String, CellValue)> = Vec::with_capacity(16);
+    let mut fields: Vec<(String, CellValue)> = Vec::with_capacity((s.len() / 12).min(16));
 
     if i < b.len() && b[i] == b'}' {
         return Some(finish_row(ts_ns, stream, severity, fields));

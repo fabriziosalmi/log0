@@ -5,7 +5,6 @@
 
 use std::sync::Arc;
 
-use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
 use log0_core::fast_json::infer_severity;
@@ -15,6 +14,7 @@ use rayon::prelude::*;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
+use super::admission::{Body, Budget};
 use super::{content_type_has, protobuf, submit};
 use crate::gostring::take_go_string;
 use crate::server::{AppState, HttpError, now_ns};
@@ -22,10 +22,10 @@ use crate::server::{AppState, HttpError, now_ns};
 pub async fn push_handler(
     State(state): State<Arc<AppState>>,
     mut headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Result<StatusCode, HttpError> {
     let is_json = content_type_has(&headers, "json")
-        || (!content_type_has(&headers, "protobuf") && body.starts_with(b"{"));
+        || (!content_type_has(&headers, "protobuf") && body.bytes.starts_with(b"{"));
     if !is_json {
         // Implied by the protocol: most clients do not declare it.
         headers.insert(
@@ -33,13 +33,21 @@ pub async fn push_handler(
             header::HeaderValue::from_static("snappy"),
         );
     }
-    submit(&state, &headers, body, move |decoded| {
+    submit(&state, &headers, body, move |decoded, budget| {
         let streams = if is_json {
+            budget.spend_json(decoded)?;
             parse_json(decoded)?
         } else {
-            parse_protobuf(decoded)?
+            parse_protobuf(decoded, budget)?
         };
-        Ok(streams.into_par_iter().flat_map(stream_rows).collect())
+        let rows: Vec<Vec<_>> = streams
+            .into_par_iter()
+            .map(|stream| {
+                let rows = stream_rows(stream).map(|row| budget.accept(row));
+                rows.collect::<Result<_, _>>()
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(rows.into_iter().flatten().collect())
     })
     .await?;
     Ok(StatusCode::NO_CONTENT)
@@ -106,7 +114,7 @@ fn parse_json(body: &[u8]) -> Result<Vec<Stream>, String> {
         .collect())
 }
 
-fn parse_protobuf(body: &[u8]) -> Result<Vec<Stream>, String> {
+fn parse_protobuf(body: &[u8], budget: &Budget) -> Result<Vec<Stream>, String> {
     let mut streams = Vec::new();
     protobuf::read_message(body, |field, value| {
         if field == 1 {
@@ -117,11 +125,12 @@ fn parse_protobuf(body: &[u8]) -> Result<Vec<Stream>, String> {
             protobuf::read_message(value.bytes(), |field, value| {
                 match field {
                     1 => stream.labels = parse_label_set(&value.string())?,
-                    2 => stream.entries.push(parse_entry(value.bytes())?),
+                    2 => stream.entries.push(parse_entry(value.bytes(), budget)?),
                     _ => {}
                 }
                 Ok(())
             })?;
+            budget.spend(size_of::<Stream>())?;
             streams.push(stream);
         }
         Ok(())
@@ -129,7 +138,8 @@ fn parse_protobuf(body: &[u8]) -> Result<Vec<Stream>, String> {
     Ok(streams)
 }
 
-fn parse_entry(message: &[u8]) -> Result<Entry, String> {
+fn parse_entry(message: &[u8], budget: &Budget) -> Result<Entry, String> {
+    budget.spend(size_of::<Entry>())?;
     let mut entry = Entry {
         ts_ns: 0,
         line: String::new(),
@@ -157,6 +167,7 @@ fn parse_entry(message: &[u8]) -> Result<Entry, String> {
                     }
                     Ok(())
                 })?;
+                budget.spend(size_of::<(String, String)>())?;
                 entry.metadata.push(pair);
             }
             _ => {}
@@ -187,7 +198,7 @@ fn parse_label_set(s: &str) -> Result<Labels, String> {
 const SOURCE_LABELS: [&str; 5] = ["service", "service_name", "job", "app", "container"];
 const LEVEL_FIELDS: [&str; 4] = ["level", "severity", "detected_level", "lvl"];
 
-fn stream_rows(stream: Stream) -> Vec<ParsedRow> {
+fn stream_rows(stream: Stream) -> impl Iterator<Item = ParsedRow> {
     let mut labels = stream.labels;
     let find = |name: &str| labels.iter().position(|(k, _)| k == name);
     let source = SOURCE_LABELS.into_iter().find_map(find);
@@ -200,8 +211,7 @@ fn stream_rows(stream: Stream) -> Vec<ParsedRow> {
     stream
         .entries
         .into_iter()
-        .map(|entry| entry_row(&name, &labels, entry))
-        .collect()
+        .map(move |entry| entry_row(&name, &labels, entry))
 }
 
 fn entry_row(stream: &str, labels: &Labels, entry: Entry) -> ParsedRow {
@@ -258,12 +268,21 @@ fn entry_row(stream: &str, labels: &Labels, entry: Entry) -> ParsedRow {
     }
 }
 
-/// Fields of a JSON or logfmt line, named as Loki does.
+/// Limits on the fields extracted from one line, and on the length of their names: those of
+/// nested objects repeat the names around them.
+const MAX_EXTRACTED: usize = 1024;
+const MAX_EXTRACTED_NAMES: usize = 64 * 1024;
+
+/// Fields of a JSON or logfmt line, named as Loki does. None for a line with too many: it is
+/// data rather than a log, and still searchable as text.
 fn extract_fields(line: &str) -> Vec<(String, CellValue)> {
     let mut fields = Vec::new();
     if line.trim_start().starts_with('{') {
         if let Ok(Value::Object(map)) = serde_json::from_str(line) {
-            flatten("", map, &mut fields);
+            let mut names = MAX_EXTRACTED_NAMES;
+            if flatten("", map, &mut fields, &mut names).is_none() {
+                fields.clear();
+            }
         }
     } else {
         fields = parse_logfmt(line).unwrap_or_default();
@@ -283,16 +302,26 @@ fn label_name(name: &str) -> String {
         .collect()
 }
 
-fn flatten(prefix: &str, map: Map<String, Value>, out: &mut Vec<(String, CellValue)>) {
+fn flatten(
+    prefix: &str,
+    map: Map<String, Value>,
+    out: &mut Vec<(String, CellValue)>,
+    names_left: &mut usize,
+) -> Option<()> {
     for (k, v) in map {
+        *names_left = names_left.checked_sub(prefix.len() + k.len())?;
+        if out.len() == MAX_EXTRACTED {
+            return None;
+        }
         let name = format!("{prefix}{}", label_name(&k));
         match v {
-            Value::Object(inner) => flatten(&format!("{name}_"), inner, out),
+            Value::Object(inner) => flatten(&format!("{name}_"), inner, out, names_left)?,
             // Loki skips these too. They are still in the line.
             Value::Array(_) | Value::Null => {}
             v => out.push((name, CellValue::from_json(v))),
         }
     }
+    Some(())
 }
 
 /// Parses `level=info msg="request done" ms=12`. `None` if any part of the line is not a pair,
@@ -317,6 +346,9 @@ fn parse_logfmt(line: &str) -> Option<Vec<(String, CellValue)>> {
             return None;
         }
         rest = rest.trim_start();
+        if fields.len() == MAX_EXTRACTED {
+            return None;
+        }
         fields.push((label_name(key), value));
     }
     Some(fields)
@@ -373,7 +405,7 @@ mod tests {
             encode::message(2, &entry),
             encode::int(3, 99),
         ];
-        let from_protobuf = parse_protobuf(&encode::message(1, &stream)).unwrap();
+        let from_protobuf = parse_protobuf(&encode::message(1, &stream), &Budget::new()).unwrap();
         let from_protobuf = from_protobuf
             .into_iter()
             .flat_map(stream_rows)
@@ -390,7 +422,7 @@ mod tests {
             assert_eq!(text(row, "trace_id").unwrap(), "t1");
             assert_eq!(text(row, "msg").unwrap(), "boom");
         }
-        assert!(parse_protobuf(b"\x0a\xff").is_err());
+        assert!(parse_protobuf(b"\x0a\xff", &Budget::new()).is_err());
     }
 
     #[test]
@@ -446,5 +478,22 @@ mod tests {
         for not_logfmt in ["took a=5", "a=5 done", r#"a="x"y"#, "=5", r#"a="x"#] {
             assert_eq!(parse_logfmt(not_logfmt), None, "{not_logfmt}");
         }
+    }
+
+    #[test]
+    fn deeply_nested_names_are_not_extracted() {
+        let push = |line: String| {
+            row(serde_json::json!({ "streams": [{ "stream": {}, "values": [["1", line]] }] }))
+        };
+        let inner: Map<_, _> = (0..100).map(|i| (format!("k{i}"), 1.into())).collect();
+        let nested = |name: String| serde_json::json!({ name: inner.clone() }).to_string();
+        assert_eq!(push(nested("a".into())).fields.len(), 101);
+        // Each of the 100 names would repeat the long one.
+        let line = nested("a".repeat(10_000));
+        let row = push(line.clone());
+        assert_eq!(row.fields, [("msg".to_string(), CellValue::Str(line))]);
+        let logfmt = |n: usize| (0..n).map(|i| format!("k{i}=1 ")).collect::<String>();
+        assert_eq!(push(logfmt(1024)).fields.len(), 1025);
+        assert_eq!(push(logfmt(1025)).fields.len(), 1);
     }
 }
