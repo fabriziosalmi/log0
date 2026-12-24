@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use log0_core::{
-    CompactReport, DEFAULT_MAX_SPAN_NS, Database, IngestConfig, ParsedRow, SegmentBuilder,
-    SegmentError, Wal, WalSync, compact_segments, count_compactable, wal, write_segment,
+    CompactReport, Database, IngestConfig, ParsedRow, SegmentBuilder, SegmentError, Wal, WalSync,
+    compact_segments, count_compactable, prune_before, wal, write_segment,
 };
 use tokio::sync::{Semaphore, SemaphorePermit, mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -101,17 +101,13 @@ impl Store {
 /// Background compaction settings.
 pub struct Compactor {
     pub target_rows: usize,
+    pub max_span_ns: i64,
     pub ingest: IngestConfig,
 }
 
 impl Compactor {
     pub fn run(&self, store: &Store, metrics: &Metrics) -> Result<CompactReport, String> {
-        let res = compact_segments(
-            &store.dir,
-            self.target_rows,
-            DEFAULT_MAX_SPAN_NS,
-            &self.ingest,
-        );
+        let res = compact_segments(&store.dir, self.target_rows, self.max_span_ns, &self.ingest);
         let refreshed = store.refresh();
         let res = res.and_then(|rep| refreshed.map(|()| rep));
         match &res {
@@ -139,7 +135,7 @@ pub async fn run_auto_compaction(
             let small = count_compactable(
                 &store.snapshot(),
                 compactor.target_rows,
-                DEFAULT_MAX_SPAN_NS,
+                compactor.max_span_ns,
             );
             if small >= min_segments.max(2) {
                 compactor.run(&store, &metrics)?;
@@ -150,6 +146,38 @@ pub async fn run_auto_compaction(
         if let Ok(Err(e)) = res {
             eprintln!("[log0 serve] auto-compact error: {e}");
         }
+    }
+}
+
+/// Drops segments once all their rows are older than `retention`.
+pub async fn run_retention(store: Arc<Store>, retention: Duration) {
+    // Often enough to be exact to 1%, without scanning needlessly.
+    let interval = (retention / 100).clamp(Duration::from_secs(1), Duration::from_secs(3600));
+    loop {
+        let store = store.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            let cutoff_ns = crate::server::now_ns().saturating_sub(retention.as_nanos() as i64);
+            let rep = prune_before(&store.dir, cutoff_ns)?;
+            if rep.segments_removed > 0 {
+                println!(
+                    "[log0 serve] retention: dropped {} segments ({} rows)",
+                    rep.segments_removed, rep.rows_removed
+                );
+                store.refresh()?;
+            }
+            if let Some(e) = rep.s3_error {
+                eprintln!(
+                    "[log0 serve] retention: {} S3 objects still to delete: {e}",
+                    rep.s3_deletes_pending
+                );
+            }
+            Ok::<_, SegmentError>(())
+        })
+        .await;
+        if let Ok(Err(e)) = res {
+            eprintln!("[log0 serve] retention error: {e}");
+        }
+        tokio::time::sleep(interval).await;
     }
 }
 

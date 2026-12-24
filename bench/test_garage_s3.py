@@ -220,11 +220,32 @@ root_domain = ".s3.garage.localhost"
             if name == "Q4":
                 assert resp["bytes_read"] < 200_000, f"Q4 template pruning failed on S3: read {resp['bytes_read']} bytes"
 
-        # 5. BREAK-TEST: Stop Garage S3 container -> query MUST fail with S3 connection error (proving zero local cache cheat)
+        # 5. Prune the oldest segment while Garage is up: its object must be deleted too.
+        def bucket_objects() -> int:
+            info = subprocess.check_output(["docker", "exec", cname, "/garage", "bucket", "info", "log0-cold"], text=True)
+            return int(re.search(r"Objects:\s+(\d+)", info).group(1))
+
+        def prune(before: str) -> subprocess.CompletedProcess:
+            return subprocess.run([str(log0_bin), "prune", "--db", str(db_dir), "--before", before], env=s3_env, text=True, capture_output=True)
+
+        assert bucket_objects() == 4, f"expected 4 objects, found {bucket_objects()}"
+        segs = sorted(json.loads(p.read_text())["max_ts_ns"] for p in db_dir.glob("seg_*/manifest.json"))
+        pr = prune(ns_to_rfc3339(segs[0] + 1))
+        assert pr.returncode == 0 and "pruned 1 segments" in pr.stdout, pr
+        assert bucket_objects() == 3, f"object of the pruned segment not deleted: {bucket_objects()} left"
+        print("  PRUNE: PASS (segment and its S3 object deleted, 3 objects left)")
+
+        # 6. BREAK-TEST: Stop Garage S3 container -> query MUST fail with S3 connection error (proving zero local cache cheat)
         subprocess.run(["docker", "rm", "-f", cname], check=True, stdout=subprocess.DEVNULL)
         st, raw = http_req("http://127.0.0.1:19530/query", "POST", queries[0][1].encode())
         assert st >= 400 and b"S3 connect" in raw, f"expected S3 connect failure after stopping Garage, got HTTP {st}: {raw}"
         print("  BREAK-TEST (Garage S3 stopped): PASS (explicit S3 connect error, zero local data.l0b cheat)")
+
+        # 7. With S3 down, prune hides the segment, reports the failure, and keeps the pointer for a retry.
+        pr = prune(ns_to_rfc3339(segs[1] + 1))
+        assert pr.returncode != 0 and "run prune again" in pr.stderr, pr
+        assert len(list(db_dir.glob("tmp_trash_*/remote.json"))) == 1
+        print("  PRUNE WITH S3 DOWN: PASS (reported, pointer kept for retry)")
         print("ALL PHASE 8C GARAGE S3 COLD-TIERING TESTS PASSED (10/10 ORACLE + BYTE PRUNING + BREAK-TEST)")
     finally:
         if serve_proc and serve_proc.poll() is None:

@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::fs;
-use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::io::{ErrorKind, Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::segment::{SegmentError, SegmentManifest};
-use crate::store::{MaintenanceLock, list_segment_dirs, write_atomic};
+use crate::store::{MaintenanceLock, dir_name, list_segment_dirs, write_atomic};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -27,6 +27,50 @@ pub struct RemoteSegmentPointer {
     pub bucket: String,
     pub key: String,
     pub data_bytes: u64,
+}
+
+impl RemoteSegmentPointer {
+    /// Path of the object in a request, percent-encoded as SigV4 requires.
+    fn uri_path(&self) -> String {
+        let path = format!(
+            "/{}/{}",
+            self.bucket.trim_matches('/'),
+            self.key.trim_start_matches('/')
+        );
+        let mut out = String::with_capacity(path.len());
+        for b in path.bytes() {
+            match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
+                    out.push(b as char);
+                }
+                _ => out.push_str(&format!("%{b:02X}")),
+            }
+        }
+        out
+    }
+}
+
+/// Deletes the S3 object of the offloaded segment in `seg_dir`, if it is one. An object that is
+/// already gone is not an error.
+pub(crate) fn delete_remote_data(seg_dir: &Path) -> Result<(), SegmentError> {
+    let raw = match fs::read(seg_dir.join("remote.json")) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        raw => raw?,
+    };
+    let pointer: RemoteSegmentPointer = serde_json::from_slice(&raw)?;
+    let host_port = parse_http_host_port(&pointer.endpoint)?;
+    let creds = S3Credentials::from_env()?;
+    let path = pointer.uri_path();
+    s3_http_request(
+        &host_port,
+        &pointer.region,
+        &creds,
+        "DELETE",
+        &path,
+        None,
+        &[],
+    )?;
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -97,18 +141,13 @@ impl S3ObjectHandle {
             .and_then(|v| v.checked_sub(1))
             .ok_or_else(|| SegmentError::Invalid("S3 range overflow".into()))?;
         let creds = S3Credentials::from_env()?;
-        let path = format!(
-            "/{}/{}",
-            self.pointer.bucket.trim_matches('/'),
-            self.pointer.key.trim_start_matches('/')
-        );
         let range_hdr = format!("bytes={start}-{end_inclusive}");
         let body = s3_http_request(
             &self.host_port,
             &self.pointer.region,
             &creds,
             "GET",
-            &path,
+            &self.pointer.uri_path(),
             Some(&range_hdr),
             &[],
         )?;
@@ -176,30 +215,25 @@ pub fn archive_segments_to_s3(
             skipped += 1;
             continue;
         }
-        let seg_name = seg_dir
-            .file_name()
-            .and_then(|s| s.to_str())
-            .ok_or_else(|| SegmentError::Invalid("invalid segment dir name".into()))?;
-        let key = if clean_prefix.is_empty() {
-            format!("{seg_name}/data.l0b")
-        } else {
-            format!("{clean_prefix}/{seg_name}/data.l0b")
-        };
         let payload = fs::read(&data_path)?;
         let data_bytes = payload.len() as u64;
-        let uri_path = format!("/{clean_bucket}/{key}");
-
-        // 1. Upload data.l0b with SigV4 content SHA-256 verification.
-        s3_http_request(&host_port, region, &creds, "PUT", &uri_path, None, &payload)?;
-
-        // 2. Atomically write remote.json with fsync.
+        // Several databases may share a bucket and prefix, and old segments have generic names
+        // such as `seg_000000`: the hash keeps them from overwriting each other.
+        let name = format!("{}-{}", dir_name(&seg_dir), &sha256_hex(&payload)[..16]);
+        let key = format!("{clean_prefix}/{name}/data.l0b");
         let pointer = RemoteSegmentPointer {
             endpoint: endpoint.trim_end_matches('/').to_string(),
             region: region.to_string(),
             bucket: clean_bucket.to_string(),
-            key,
+            key: key.trim_start_matches('/').to_string(),
             data_bytes,
         };
+
+        // 1. Upload data.l0b with SigV4 content SHA-256 verification.
+        let path = pointer.uri_path();
+        s3_http_request(&host_port, region, &creds, "PUT", &path, None, &payload)?;
+
+        // 2. Atomically write remote.json with fsync.
         write_atomic(&remote_path, &serde_json::to_vec_pretty(&pointer)?)?;
 
         // 3. Remove local data.l0b (manifest.json + index.l0i remain local).
@@ -321,6 +355,17 @@ fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, SegmentError> {
     Ok(out)
 }
 
+fn connect(host_port: &str) -> std::io::Result<TcpStream> {
+    let mut last = ErrorKind::AddrNotAvailable.into();
+    for addr in host_port.to_socket_addrs()? {
+        match TcpStream::connect_timeout(&addr, Duration::from_secs(10)) {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
 fn s3_http_request(
     host_port: &str,
     region: &str,
@@ -378,7 +423,7 @@ fn s3_http_request(
         body.len()
     );
 
-    let mut stream = TcpStream::connect(host_port)
+    let mut stream = connect(host_port)
         .map_err(|e| SegmentError::Invalid(format!("S3 connect {host_port} failed: {e}")))?;
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
     stream.set_write_timeout(Some(Duration::from_secs(60)))?;
@@ -423,7 +468,8 @@ fn s3_http_request(
         raw_body.to_vec()
     };
 
-    if status_code != 200 && status_code != 206 {
+    let deleted = method == "DELETE" && matches!(status_code, 204 | 404);
+    if !matches!(status_code, 200 | 206) && !deleted {
         let msg = String::from_utf8_lossy(&resp_body);
         return Err(SegmentError::Invalid(format!(
             "S3 {method} {uri_path} failed with HTTP {status_code}: {msg}"

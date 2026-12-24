@@ -22,8 +22,9 @@ use log0_core::time::{epoch_f64_to_ns, epoch_to_ns, parse_rfc3339_ns};
 use log0_core::types::severity_to_u8;
 use log0_core::wal::{self, Recovery};
 use log0_core::{
-    CellValue, CompactReport, CompressionCodec, IngestConfig, MaintenanceLock, OutputStage,
-    ParsedRow, Predicate, QueryOptions, QueryOutput, QueryPlan, RowOrder, WalSync, parse_query,
+    CellValue, CompactReport, CompressionCodec, DEFAULT_MAX_SPAN_NS, IngestConfig, MaintenanceLock,
+    OutputStage, ParsedRow, Predicate, QueryOptions, QueryOutput, QueryPlan, RowOrder, WalSync,
+    parse_query,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -32,6 +33,7 @@ use tokio::net::{TcpListener, UdpSocket};
 
 use crate::engine::{
     Batch, Buffer, Compactor, IngestQueue, Metrics, Store, lock_for_serving, run_auto_compaction,
+    run_retention,
 };
 use crate::peers::{
     PeerFailure, merge_query_outputs, normalize_peer_addr, prepare_fanout_query, query_peer_http,
@@ -53,6 +55,7 @@ pub struct ServeConfig {
     pub peer_strict: bool,
     pub auth_token: Option<String>,
     pub wal_sync: WalSync,
+    pub retention: Option<Duration>,
 }
 
 struct AppState {
@@ -68,7 +71,7 @@ struct AppState {
 
 type HttpError = (StatusCode, String);
 
-fn now_ns() -> i64 {
+pub fn now_ns() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos() as i64)
@@ -1249,6 +1252,10 @@ pub fn run_serve(cfg: ServeConfig) -> Result<(), Box<dyn std::error::Error>> {
             store,
             compactor: Arc::new(Compactor {
                 target_rows: cfg.compact_target_rows,
+                // Wider segments would outlive the retention period noticeably.
+                max_span_ns: cfg.retention.map_or(DEFAULT_MAX_SPAN_NS, |r| {
+                    DEFAULT_MAX_SPAN_NS.min(r.as_nanos() as i64 / 8)
+                }),
                 ingest: ingest_cfg(cfg.compact_target_rows),
             }),
             ingest: ingest.clone(),
@@ -1269,6 +1276,10 @@ pub fn run_serve(cfg: ServeConfig) -> Result<(), Box<dyn std::error::Error>> {
                 cfg.compact_min_segments,
             )));
         }
+
+        let retention_task = cfg
+            .retention
+            .map(|r| tokio::spawn(run_retention(state.store.clone(), r)));
 
         let app = Router::new()
             .route("/health", get(health))
@@ -1315,7 +1326,10 @@ pub fn run_serve(cfg: ServeConfig) -> Result<(), Box<dyn std::error::Error>> {
 
         // The writer flushes its last segment once every sender is gone, including those held by
         // background tasks.
-        for task in [syslog_task, compaction_task].into_iter().flatten() {
+        for task in [syslog_task, compaction_task, retention_task]
+            .into_iter()
+            .flatten()
+        {
             task.abort();
             let _ = task.await;
         }

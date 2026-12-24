@@ -9,8 +9,10 @@ use serde::Serialize;
 use crate::column::unpack_overflow;
 use crate::ingest::IngestConfig;
 use crate::query::Database;
-use crate::segment::{EXTRA_KV, SegmentBuilder, SegmentError, SegmentReader};
-use crate::store::{MaintenanceLock, list_segment_dirs, remove_segment, replace_segments};
+use crate::segment::{EXTRA_KV, SegmentBuilder, SegmentError, SegmentManifest, SegmentReader};
+use crate::store::{
+    MaintenanceLock, empty_trash, list_segment_dirs, replace_segments, trash_segment,
+};
 use crate::time::format_rfc3339_ns;
 use crate::types::{CellValue, severity_to_u8};
 use crate::wal;
@@ -47,12 +49,15 @@ pub struct CompactReport {
     pub disk_bytes_after: u64,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Default, Clone, Debug, Serialize)]
 pub struct PruneReport {
     pub segments_removed: usize,
     pub rows_removed: u64,
     pub bytes_freed: u64,
     pub segments_remaining: usize,
+    /// Removed segments whose S3 object could not be deleted yet, and why.
+    pub s3_deletes_pending: usize,
+    pub s3_error: Option<String>,
 }
 
 fn dir_disk_bytes(dir: &Path) -> u64 {
@@ -271,30 +276,26 @@ fn merge_segments(
 }
 
 /// Instant segment-level TTL retention drop: removes any segment whose `max_ts_ns < cutoff_ts_ns`.
+///
+/// The S3 objects of offloaded segments are deleted too. If that fails, the segments are gone
+/// for queries, and the next call tries again.
 pub fn prune_before(db_dir: &Path, cutoff_ts_ns: i64) -> Result<PruneReport, SegmentError> {
     let _lock = MaintenanceLock::acquire(db_dir)?;
-    let dirs = list_segment_dirs(db_dir)?;
-    let mut removed = 0usize;
-    let mut rows_removed = 0u64;
-    let mut bytes_freed = 0u64;
-    let mut remaining = 0usize;
-
-    for d in dirs {
-        let reader = SegmentReader::open(&d)?;
-        if reader.manifest.max_ts_ns < cutoff_ts_ns {
-            rows_removed += reader.manifest.rows as u64;
-            bytes_freed += dir_disk_bytes(&d);
-            remove_segment(db_dir, &d)?;
-            removed += 1;
+    let mut report = PruneReport::default();
+    for dir in list_segment_dirs(db_dir)? {
+        let raw = std::fs::read(dir.join("manifest.json"))?;
+        let manifest: SegmentManifest = serde_json::from_slice(&raw)?;
+        if manifest.max_ts_ns < cutoff_ts_ns {
+            report.rows_removed += manifest.rows as u64;
+            report.bytes_freed += dir_disk_bytes(&dir);
+            report.segments_removed += 1;
+            trash_segment(db_dir, &dir)?;
         } else {
-            remaining += 1;
+            report.segments_remaining += 1;
         }
     }
-
-    Ok(PruneReport {
-        segments_removed: removed,
-        rows_removed,
-        bytes_freed,
-        segments_remaining: remaining,
-    })
+    let (pending, error) = empty_trash(db_dir)?;
+    report.s3_deletes_pending = pending;
+    report.s3_error = error.map(|e| e.to_string());
+    Ok(report)
 }
