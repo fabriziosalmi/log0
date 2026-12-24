@@ -104,6 +104,7 @@ impl Test<'_> {
             (CellValue::Str(s), _) => self.text(s.as_bytes()),
             (_, Test::Num(op, int, float)) => Self::number(op, *int, *float, cell),
             (CellValue::Float64(f), Test::Eq(v)) => v.parse() == Ok(*f),
+            (CellValue::Int64(i), Test::Eq(v)) => equals_int(v, *i),
             _ => self.text(cell.to_lossless_string().as_bytes()),
         }
     }
@@ -115,6 +116,17 @@ impl Test<'_> {
             Test::Contains(..) => 4,
             Test::Regex(..) => 5,
         }
+    }
+}
+
+/// Whether text denotes the number `i`. Like a float column, where 7 cannot be told from 7.0, an
+/// integer column accepts both: which of the two a segment has depends on its other rows.
+fn equals_int(text: &str, i: i64) -> bool {
+    match text.parse::<i64>() {
+        Ok(n) => n == i,
+        Err(_) => text
+            .parse::<f64>()
+            .is_ok_and(|f| f == i as f64 && f as i64 == i),
     }
 }
 
@@ -263,9 +275,12 @@ fn field_may_match(
             (Some(ZoneMap::Float64 { min, max }), Test::Num(op, _, v)) => {
                 range_may_match(op, min, max, v)
             }
-            (Some(ZoneMap::Int64 { min, max }), Test::Eq(v)) => {
-                v.parse::<i64>().is_ok_and(|v| *min <= v && v <= *max)
-            }
+            (Some(ZoneMap::Int64 { min, max }), Test::Eq(v)) => match v.parse::<i64>() {
+                Ok(v) => *min <= v && v <= *max,
+                Err(_) => v
+                    .parse::<f64>()
+                    .is_ok_and(|v| *min as f64 <= v && v <= *max as f64),
+            },
             (Some(ZoneMap::Float64 { min, max }), Test::Eq(v)) => {
                 v.parse::<f64>().is_ok_and(|v| *min <= v && v <= *max)
             }
@@ -866,9 +881,15 @@ impl<'a> Execution<'a> {
     fn series(&self, spec: &SeriesSpec) -> Result<Vec<Series>, SegmentError> {
         /// Together with the limits on points, bounds the memory used.
         const MAX_CELLS: usize = 5_000_000;
+        const MAX_LABELS: usize = 64;
         if spec.step_ns <= 0 || spec.range_ns <= 0 || spec.points == 0 {
             return Err(SegmentError::Invalid(
                 "step, range, and points must be positive".into(),
+            ));
+        }
+        if spec.points >= MAX_CELLS || spec.by.len() > MAX_LABELS {
+            return Err(SegmentError::Invalid(
+                "too many points or grouping labels".into(),
             ));
         }
         let max_series = MAX_CELLS / (spec.points + 1);

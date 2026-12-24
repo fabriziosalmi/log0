@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Fabrizio Salmi <https://github.com/fabriziosalmi>
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::net::IpAddr;
@@ -86,6 +86,12 @@ pub struct SegmentManifest {
     pub streams: Vec<String>,
     pub templates: Vec<TemplateEntry>,
     pub columns: Vec<ColumnSchema>,
+    /// Names of the fields in `EXTRA_KV`.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub overflow_fields: BTreeSet<String>,
+    /// Whether `overflow_fields` has all of them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub overflow_fields_complete: bool,
     pub blocks: Vec<BlockMeta>,
     /// Write-ahead log files whose rows are in this segment, and need no replay.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -144,12 +150,18 @@ pub struct SegmentBuilder {
     col_names: Vec<String>,
     col_values: Vec<Vec<CellValue>>,
     extra_kv_col: Option<usize>,
+    overflow_fields: BTreeSet<String>,
+    /// Bytes of names that `overflow_fields` may still take. `None` once some did not fit.
+    overflow_names_left: Option<usize>,
     text_bytes: usize,
     /// Write-ahead log files whose rows are all in this buffer.
     pub wal_ids: Vec<String>,
 }
 
 impl SegmentBuilder {
+    /// Field names made of data, such as identifiers, must not swell the manifest.
+    const MAX_OVERFLOW_NAMES: usize = 64 * 1024;
+
     pub fn new(
         capacity: usize,
         block_rows: usize,
@@ -171,6 +183,8 @@ impl SegmentBuilder {
             col_names: Vec::with_capacity(32),
             col_values: Vec::with_capacity(32),
             extra_kv_col: None,
+            overflow_fields: BTreeSet::new(),
+            overflow_names_left: Some(Self::MAX_OVERFLOW_NAMES),
             text_bytes: 0,
             wal_ids: Vec::new(),
         }
@@ -246,6 +260,14 @@ impl SegmentBuilder {
                     self.col_values[cidx][row_idx] = val;
                 }
             } else {
+                if !self.overflow_fields.contains(&name)
+                    && let Some(left) = self.overflow_names_left
+                {
+                    self.overflow_names_left = left.checked_sub(name.len());
+                    if self.overflow_names_left.is_some() {
+                        self.overflow_fields.insert(name.clone());
+                    }
+                }
                 let map = overflow.get_or_insert_with(serde_json::Map::new);
                 map.insert(name, val.to_json());
             }
@@ -827,6 +849,9 @@ impl SegmentBuilder {
             wal_ids: self.wal_ids.clone(),
             templates,
             columns: schema,
+            overflow_fields: self.overflow_fields.clone(),
+            overflow_fields_complete: self.overflow_names_left.is_some()
+                && self.extra_kv_col.is_some(),
             blocks: blocks_meta,
         };
 

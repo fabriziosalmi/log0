@@ -124,6 +124,49 @@ fn labels_resolve_to_stored_fields() {
     }
 }
 
+/// Fields beyond the column limit of a segment have the same labels as the others.
+#[test]
+fn labels_of_overflow_fields() {
+    let dir = std::env::temp_dir().join(format!("log0-loki-overflow-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let cfg = IngestConfig {
+        max_columns: 1,
+        ..IngestConfig::default()
+    };
+    let data = r#"{"id":"a","http.method":"GET"}
+{"id":"b","http.method":"POST"}
+{"id":"c"}"#;
+    ingest_ndjson_reader(&mut data.as_bytes(), &dir, &cfg).unwrap();
+    let db = TestDb(dir);
+    for (query, ids) in [
+        (r#"{http_method="GET"}"#, "a"),
+        (r#"{http_method!="GET"}"#, "bc"),
+        (r#"{http_method=""}"#, "c"),
+        (r#"{id=~".+"} | http_method=~"P.*""#, "b"),
+    ] {
+        let mut found: Vec<char> = db.ids(query).chars().collect();
+        found.sort();
+        assert_eq!(found.into_iter().collect::<String>(), ids, "{query}");
+    }
+    let QueryOutput::TopK { entries } = db.run(Vec::new(), Vec::new(), What::LabelNames) else {
+        panic!()
+    };
+    assert!(entries.iter().any(|(name, _)| name == "http_method"));
+}
+
+#[test]
+fn hostile_series_requests_are_refused() {
+    let db = sample("hostile");
+    let db = Database::open(&db.0).unwrap();
+    for points in [100_000_000_000, usize::MAX] {
+        let mut query = count_groups(Vec::new(), Vec::new(), Vec::new());
+        if let What::Series { points: p, .. } = &mut query.what {
+            *p = points;
+        }
+        assert!(query.run(&db).is_err());
+    }
+}
+
 #[test]
 fn label_names_and_values() {
     let db = sample("names");
