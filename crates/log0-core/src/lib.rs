@@ -1,7 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Fabrizio Salmi <https://github.com/fabriziosalmi>
 // SPDX-License-Identifier: Apache-2.0
 
+mod column;
 pub mod encoding;
+mod exec;
 pub mod fast_json;
 pub mod ingest;
 pub mod lifecycle;

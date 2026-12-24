@@ -235,11 +235,12 @@ impl Default for TemplateTableBuilder {
 /// or requires parameter inspection for `msg.contains(needle)`.
 /// Guaranteed zero false negatives.
 pub fn classify_template_substring(entry: &TemplateEntry, tid: u16, needle: &str) -> TemplateMatch {
-    if needle.is_empty() {
-        return TemplateMatch::DefiniteMatch;
-    }
+    // Includes null rows, which do not even match an empty needle.
     if tid == RAW_FALLBACK_TID {
         return TemplateMatch::CandidateNeedsParams;
+    }
+    if needle.is_empty() {
+        return TemplateMatch::DefiniteMatch;
     }
     // 1. If any static literal segment between `{}` already contains `needle`, it is a 100% match.
     for static_part in entry.pattern.split("{}") {
@@ -524,6 +525,64 @@ pub fn encode_template_params(row_params: &[Vec<&str>]) -> Vec<u8> {
         }
     }
     out
+}
+
+/// Validated parameters chunk, read row by row without allocating a string per parameter.
+pub struct TemplateParams {
+    buf: Vec<u8>,
+    /// Offset of each row's parameter count.
+    starts: Vec<u32>,
+}
+
+impl TemplateParams {
+    pub fn new(buf: Vec<u8>, count: usize) -> Result<Self, CodecError> {
+        let mut starts = Vec::with_capacity(count);
+        let mut pos = 0;
+        for _ in 0..count {
+            // Chunks are capped at 128 MiB, so offsets fit.
+            starts.push(pos as u32);
+            for _ in 0..get_varint_u64(&buf, &mut pos)? {
+                let len = get_varint_u64(&buf, &mut pos)? as usize;
+                let bytes = buf
+                    .get(pos..pos.saturating_add(len))
+                    .ok_or(CodecError::Corrupt("template param EOF"))?;
+                std::str::from_utf8(bytes)
+                    .map_err(|_| CodecError::Corrupt("template param utf8"))?;
+                pos += len;
+            }
+        }
+        Ok(Self { buf, starts })
+    }
+
+    /// Rebuilds the text of `row` into `out`. Returns false when the row is null.
+    pub fn render(&self, row: usize, tid: u16, pattern: &str, out: &mut Vec<u8>) -> bool {
+        out.clear();
+        let mut pos = self.starts[row] as usize;
+        // Every read below was bounds-checked by `new`.
+        let mut next = || get_varint_u64(&self.buf, &mut pos).unwrap_or(0) as usize;
+        let n = next();
+        if tid == RAW_FALLBACK_TID {
+            if n == 0 {
+                return false;
+            }
+            let len = next();
+            out.extend_from_slice(&self.buf[pos..pos + len]);
+            return true;
+        }
+        let mut literals = pattern.split("{}");
+        out.extend_from_slice(literals.next().unwrap_or_default().as_bytes());
+        for lit in literals.take(n) {
+            let len = get_varint_u64(&self.buf, &mut pos).unwrap_or(0) as usize;
+            out.extend_from_slice(&self.buf[pos..pos + len]);
+            pos += len;
+            out.extend_from_slice(lit.as_bytes());
+        }
+        true
+    }
+
+    pub fn is_null(&self, row: usize) -> bool {
+        self.buf[self.starts[row] as usize] == 0
+    }
 }
 
 pub fn decode_template_params(buf: &[u8], count: usize) -> Result<Vec<Vec<String>>, CodecError> {

@@ -7,7 +7,15 @@ All notable changes to `log0` are documented in this file.
 ### Added
 - Query language: `!=`, `!~`, `!=~`, `NOT`, `OR`, parentheses, `not in`, and `not contains`. A negated term is the exact complement, so rows without the field match it.
 
+### Changed
+- Queries outside the Q1-Q10 fast paths read only the columns they need, prune with zone maps, Bloom filters, and templates, run in parallel, and build rows only for the final `limit`. On the 1M-row corpora, on 4 cores, typical ad-hoc filters went from about 1.1 s to 1-60 ms.
+- `--explain`, `/query`, and MCP report the chunks and bytes actually read by those queries.
+- `log0 export` streams its rows instead of holding all of them in memory.
+
 ### Fixed: queries returning wrong results
+- Fields beyond the 256-column limit of a segment could not be filtered or aggregated. They are now also returned as normal fields rather than inside `extra_kv`.
+- Fields named `ts`, `stream`, or `severity` that cannot fill the envelope (for example a Loki label called `stream`) were returned in place of the envelope value that queries match. They are now named `ts_field`, `stream_field`, and `severity_field`.
+- Rows without `msg` matched `msg~""` in some queries, and large integers were rounded in segments that also held fractional values of the same field.
 - Template pruning dropped matching rows when a `msg~` phrase spanned a variable token (`msg~"after 9 seconds"`) and for some `uri=~` regexes. Pruning is now checked by a differential test against a naive scan.
 - Fast paths assumed column types: `trace_id=`, `client_ip=`, `topk client_ip`, and `latency_ms>X status>=Y` failed or returned 0 when the inferred type differed (repeated IDs, `-` as IP, fractional latencies).
 - Numeric comparisons now work on float columns and on columns whose type drifted to text, and accept fractional literals (`duration>0.5`).

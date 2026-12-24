@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use crate::ingest::IngestConfig;
-use crate::segment::{SegmentBuilder, SegmentError, SegmentReader};
+use crate::segment::{EXTRA_KV, SegmentBuilder, SegmentError, SegmentReader};
 use crate::time::format_rfc3339_ns;
 use crate::types::{CellValue, severity_to_u8};
 
@@ -250,7 +250,7 @@ fn merge_segments(
                     match &vals[r] {
                         CellValue::Null => {}
                         // Unpack overflow columns so they are not nested into a new one.
-                        CellValue::Str(s) if name == "extra_kv" => {
+                        CellValue::Str(s) if name == EXTRA_KV => {
                             match serde_json::from_str::<serde_json::Map<_, _>>(s) {
                                 Ok(map) => fields.extend(
                                     map.into_iter().map(|(k, v)| (k, CellValue::from_json(v))),
