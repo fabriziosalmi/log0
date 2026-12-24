@@ -7,9 +7,20 @@ All notable changes to `log0` are documented in this file.
 ### Added
 - Query language: `!=`, `!~`, `!=~`, `NOT`, `OR`, parentheses, `not in`, and `not contains`. A negated term is the exact complement, so rows without the field match it.
 
+### Fixed: segments lost, duplicated, or hidden
+- A crash or an error during compaction could leave rows both in the merged segment and in its sources, or in neither. A merged segment now replaces its sources in one atomic step.
+- `log0 serve`, `log0 ingest`, and `log0 compact` can share a database directory: maintenance is serialized by a file lock, segment names are never reused, and `serve` picks up changes made by other processes within `--flush-secs`.
+- Segments are fsynced, with their directories, before they become visible. A failed flush in `serve` keeps its rows and is retried instead of dropping them.
+- Temporary directories left by a crash are cleaned up.
+- Compaction no longer merges segments far apart in time (more than a day), which made `prune` keep old rows.
+- One unreadable segment no longer blocks the compaction of the others.
+
 ### Changed
 - Queries outside the Q1-Q10 fast paths read only the columns they need, prune with zone maps, Bloom filters, and templates, run in parallel, and build rows only for the final `limit`. On the 1M-row corpora, on 4 cores, typical ad-hoc filters went from about 1.1 s to 1-60 ms.
 - `--explain`, `/query`, and MCP report the chunks and bytes actually read by those queries.
+- Queries in `serve` run on snapshots: they no longer block, and are not blocked by, flushes and compactions. Compaction runs in the background.
+- Segment directories are named `seg_<nanoseconds>_<pid>_<n>` instead of `seg_NNNNNN`. Existing ones keep working.
+- The minimum supported Rust version is 1.89.
 - `log0 export` streams its rows instead of holding all of them in memory.
 
 ### Fixed: queries returning wrong results

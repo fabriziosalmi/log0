@@ -12,9 +12,9 @@ use std::time::Instant;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use log0_core::{
-    CompressionCodec, Database, IngestConfig, QueryOptions, QueryOutput, archive_segments_to_s3,
-    compact_segments, ingest_ndjson, ingest_ndjson_reader, inspect_database, prune_before,
-    time::parse_rfc3339_ns,
+    CompressionCodec, DEFAULT_MAX_SPAN_NS, Database, IngestConfig, QueryOptions, QueryOutput,
+    archive_segments_to_s3, compact_segments, ingest_ndjson, ingest_ndjson_reader,
+    inspect_database, prune_before, time::parse_rfc3339_ns,
 };
 
 #[derive(Parser)]
@@ -363,7 +363,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 max_columns: 256,
             };
             let t0 = Instant::now();
-            let rep = compact_segments(&db, target_rows, &cfg)?;
+            let rep = compact_segments(&db, target_rows, DEFAULT_MAX_SPAN_NS, &cfg)?;
             println!(
                 "compacted {} -> {} segments ({} rows) in {:.3}s | disk {:.2} MiB -> {:.2} MiB",
                 rep.segments_before,

@@ -96,7 +96,7 @@ docker run --rm -p 9420:9420 -p 5514:5514/udp -v log0-data:/data log0:local
 
 ### Build from Source
 
-Requires Rust 1.85+ (Edition 2024):
+Requires Rust 1.89+ (Edition 2024):
 
 ```bash
 cargo build --release -p log0-cli

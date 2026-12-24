@@ -6,8 +6,11 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
+use crate::column::unpack_overflow;
 use crate::ingest::IngestConfig;
+use crate::query::Database;
 use crate::segment::{EXTRA_KV, SegmentBuilder, SegmentError, SegmentReader};
+use crate::store::{MaintenanceLock, list_segment_dirs, remove_segment, replace_segments};
 use crate::time::format_rfc3339_ns;
 use crate::types::{CellValue, severity_to_u8};
 
@@ -62,28 +65,6 @@ fn dir_disk_bytes(dir: &Path) -> u64 {
         .sum()
 }
 
-pub(crate) fn list_segment_dirs(db_dir: &Path) -> Result<Vec<PathBuf>, SegmentError> {
-    let mut dirs = Vec::new();
-    if !db_dir.exists() {
-        return Ok(dirs);
-    }
-    for entry in fs::read_dir(db_dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        let fname = entry.file_name();
-        let fname_s = fname.to_string_lossy();
-        // Skip incomplete crash-leftover temporary directories
-        if fname_s.contains(".tmp") || fname_s.starts_with("tmp_") {
-            continue;
-        }
-        if path.is_dir() && path.join("manifest.json").exists() {
-            dirs.push(path);
-        }
-    }
-    dirs.sort();
-    Ok(dirs)
-}
-
 pub fn inspect_database(db_dir: &Path) -> Result<InspectReport, SegmentError> {
     let dirs = list_segment_dirs(db_dir)?;
     let mut segments = Vec::with_capacity(dirs.len());
@@ -126,122 +107,135 @@ pub fn inspect_database(db_dir: &Path) -> Result<InspectReport, SegmentError> {
     })
 }
 
-/// Number of segments `compact_segments` would merge: local and smaller than `target_rows`.
-pub fn count_compactable(db: &crate::query::Database, target_rows: usize) -> usize {
-    db.segments
-        .iter()
-        .filter(|s| !s.is_remote() && s.manifest.rows < target_rows)
-        .count()
+/// Default cap on the time covered by a merged segment. Retention drops whole segments, so one
+/// covering months would keep its oldest rows for that long.
+pub const DEFAULT_MAX_SPAN_NS: i64 = 24 * 3_600 * 1_000_000_000;
+
+/// Groups of segments, by index, that compaction should merge into one each: local, adjacent in
+/// time, and together within `target_rows` rows and `max_span_ns`.
+fn plan_compaction<'a>(
+    segments: impl Iterator<Item = &'a SegmentReader>,
+    target_rows: usize,
+    max_span_ns: i64,
+) -> Vec<Vec<usize>> {
+    struct Seg {
+        min: i64,
+        max: i64,
+        rows: usize,
+        idx: usize,
+    }
+    let span = |min: i64, max: i64| max.saturating_sub(min);
+    let mut small: Vec<Seg> = segments
+        .enumerate()
+        .filter(|(_, s)| !s.is_remote() && s.manifest.rows < target_rows)
+        .map(|(idx, s)| Seg {
+            min: s.manifest.min_ts_ns,
+            max: s.manifest.max_ts_ns,
+            rows: s.manifest.rows,
+            idx,
+        })
+        .collect();
+    small.sort_by_key(|s| (s.min, s.idx));
+
+    let mut groups = Vec::new();
+    let mut group: Vec<usize> = Vec::new();
+    let (mut min, mut max, mut rows, mut widest) = (0, 0, 0, 0);
+    for s in small {
+        // Segments that already exceed the span may still absorb what they overlap.
+        let limit = max_span_ns.max(widest).max(span(s.min, s.max));
+        let fits = rows + s.rows <= target_rows && span(min.min(s.min), max.max(s.max)) <= limit;
+        if group.is_empty() || !fits {
+            groups.push(std::mem::take(&mut group));
+            (min, max, rows, widest) = (s.min, s.max, 0, 0);
+        }
+        group.push(s.idx);
+        (min, max) = (min.min(s.min), max.max(s.max));
+        rows += s.rows;
+        widest = widest.max(span(s.min, s.max));
+    }
+    groups.push(group);
+    groups.retain(|g| g.len() > 1);
+    groups
 }
 
-/// Segment compaction: merges local segments smaller than `target_rows` into target-sized ones
+/// Number of segments `compact_segments` would merge.
+pub fn count_compactable(
+    db: &crate::query::Database,
+    target_rows: usize,
+    max_span_ns: i64,
+) -> usize {
+    let segments = db.segments.iter().map(|s| s.as_ref());
+    plan_compaction(segments, target_rows, max_span_ns)
+        .iter()
+        .map(Vec::len)
+        .sum()
+}
+
+/// Segment compaction: merges local segments smaller than `target_rows` that are close in time
 /// (rebuilding unified template tables, dictionaries, and Bloom filters). Segments already at
 /// the target size, or offloaded to S3, are left alone.
 ///
-/// Merged segments are built in temporary directories that readers ignore, and are renamed into
-/// place only once all of them are complete. A failure before that point leaves the database
-/// untouched.
+/// Each merged segment replaces its sources in one atomic step, so an error or a crash leaves
+/// every row in exactly one visible segment.
 pub fn compact_segments(
     db_dir: &Path,
     target_rows: usize,
+    max_span_ns: i64,
     cfg: &IngestConfig,
 ) -> Result<CompactReport, SegmentError> {
-    let all_dirs = list_segment_dirs(db_dir)?;
-    let segments_before = all_dirs.len();
-    let disk_bytes_before: u64 = all_dirs.iter().map(|d| dir_disk_bytes(d)).sum();
-
-    let mut old: Vec<(PathBuf, SegmentReader)> = Vec::new();
-    for d in all_dirs {
-        let reader = SegmentReader::open(&d)?;
-        if !reader.is_remote() && reader.manifest.rows < target_rows {
-            old.push((d, reader));
-        }
-    }
-    if old.len() <= 1 {
-        return Ok(CompactReport {
-            segments_before,
-            segments_after: segments_before,
-            rows_compacted: 0,
-            disk_bytes_before,
-            disk_bytes_after: disk_bytes_before,
-        });
-    }
-
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let mut staged: Vec<(PathBuf, PathBuf)> = Vec::new();
-    let merged = merge_segments(&old, db_dir, target_rows, cfg, stamp, &mut staged);
-    let rows_compacted = match merged {
-        Ok(rows) => rows,
-        Err(e) => {
-            for (tmp_dir, _) in &staged {
-                let _ = fs::remove_dir_all(tmp_dir);
-            }
-            return Err(e);
-        }
+    let _lock = MaintenanceLock::acquire(db_dir)?;
+    let disk_bytes = || -> Result<u64, SegmentError> {
+        let dirs = list_segment_dirs(db_dir)?;
+        Ok(dirs.iter().map(|d| dir_disk_bytes(d)).sum())
     };
-
-    for (tmp_dir, final_dir) in &staged {
-        if let Err(e) = fs::rename(tmp_dir, final_dir) {
-            // Roll back, or the rows already in place would be served twice.
-            for (tmp_dir, final_dir) in &staged {
-                let _ = fs::remove_dir_all(tmp_dir);
-                let _ = fs::remove_dir_all(final_dir);
+    let db = Database::open(db_dir)?;
+    let mut report = CompactReport {
+        segments_before: db.segments.len(),
+        segments_after: db.segments.len(),
+        rows_compacted: 0,
+        disk_bytes_before: disk_bytes()?,
+        disk_bytes_after: 0,
+    };
+    let groups = plan_compaction(
+        db.segments.iter().map(|s| s.as_ref()),
+        target_rows,
+        max_span_ns,
+    );
+    let mut first_err = None;
+    for group in groups {
+        let segments: Vec<&SegmentReader> =
+            group.iter().map(|&i| db.segments[i].as_ref()).collect();
+        let dirs: Vec<PathBuf> = segments.iter().map(|s| s.dir.clone()).collect();
+        let merged = merge_segments(&segments, cfg)
+            .and_then(|merged| replace_segments(db_dir, &merged, &dirs).map(|()| merged.len()));
+        match merged {
+            Ok(rows) => {
+                report.segments_after -= dirs.len() - 1;
+                report.rows_compacted += rows as u64;
             }
-            return Err(e.into());
+            // One unreadable segment must not keep all the others from being merged.
+            Err(e) => _ = first_err.get_or_insert(e),
         }
     }
-    let segments_after = segments_before - old.len() + staged.len();
-    for (old_dir, reader) in old {
-        drop(reader);
-        fs::remove_dir_all(&old_dir)?;
+    if let Some(e) = first_err {
+        return Err(e);
     }
-
-    Ok(CompactReport {
-        segments_before,
-        segments_after,
-        rows_compacted,
-        disk_bytes_before,
-        disk_bytes_after: list_segment_dirs(db_dir)?
-            .iter()
-            .map(|d| dir_disk_bytes(d))
-            .sum(),
-    })
+    report.disk_bytes_after = disk_bytes()?;
+    Ok(report)
 }
 
-/// Writes the rows of `old` into new segments under temporary directories, recording each
-/// `(temporary, final)` pair in `staged` before writing it.
 fn merge_segments(
-    old: &[(PathBuf, SegmentReader)],
-    db_dir: &Path,
-    target_rows: usize,
+    segments: &[&SegmentReader],
     cfg: &IngestConfig,
-    stamp: u128,
-    staged: &mut Vec<(PathBuf, PathBuf)>,
-) -> Result<u64, SegmentError> {
-    let new_builder = || {
-        SegmentBuilder::new(
-            target_rows,
-            cfg.block_rows,
-            cfg.codec,
-            cfg.zstd_level,
-            cfg.max_columns,
-        )
-    };
-    let mut flush = |builder: SegmentBuilder| -> Result<(), SegmentError> {
-        let idx = staged.len();
-        let tmp_dir = db_dir.join(format!("tmp_compact_{stamp}_{idx:06}"));
-        let final_dir = db_dir.join(format!("seg_c{stamp}_{idx:06}"));
-        staged.push((tmp_dir.clone(), final_dir));
-        builder.flush(&tmp_dir)?;
-        Ok(())
-    };
-
-    let mut builder = new_builder();
-    let mut rows = 0u64;
-    for (_, reader) in old {
+) -> Result<SegmentBuilder, SegmentError> {
+    let mut builder = SegmentBuilder::new(
+        segments.iter().map(|s| s.manifest.rows).sum(),
+        cfg.block_rows,
+        cfg.codec,
+        cfg.zstd_level,
+        cfg.max_columns,
+    );
+    for reader in segments {
         for b_idx in 0..reader.manifest.blocks.len() {
             let blk = reader.read_block(b_idx)?;
             for r in 0..blk.ts.len() {
@@ -250,14 +244,11 @@ fn merge_segments(
                     match &vals[r] {
                         CellValue::Null => {}
                         // Unpack overflow columns so they are not nested into a new one.
-                        CellValue::Str(s) if name == EXTRA_KV => {
-                            match serde_json::from_str::<serde_json::Map<_, _>>(s) {
-                                Ok(map) => fields.extend(
-                                    map.into_iter().map(|(k, v)| (k, CellValue::from_json(v))),
-                                ),
-                                Err(_) => fields.push((name.clone(), vals[r].clone())),
-                            }
-                        }
+                        CellValue::Str(s) if name == EXTRA_KV => match unpack_overflow(s) {
+                            Some(map) => fields
+                                .extend(map.into_iter().map(|(k, v)| (k, CellValue::from_json(v)))),
+                            None => fields.push((name.clone(), vals[r].clone())),
+                        },
                         v => fields.push((name.clone(), v.clone())),
                     }
                 }
@@ -267,21 +258,15 @@ fn merge_segments(
                     severity_to_u8(blk.severities[r]),
                     fields,
                 );
-                rows += 1;
-                if builder.len() >= target_rows {
-                    flush(std::mem::replace(&mut builder, new_builder()))?;
-                }
             }
         }
     }
-    if !builder.is_empty() {
-        flush(builder)?;
-    }
-    Ok(rows)
+    Ok(builder)
 }
 
 /// Instant segment-level TTL retention drop: removes any segment whose `max_ts_ns < cutoff_ts_ns`.
 pub fn prune_before(db_dir: &Path, cutoff_ts_ns: i64) -> Result<PruneReport, SegmentError> {
+    let _lock = MaintenanceLock::acquire(db_dir)?;
     let dirs = list_segment_dirs(db_dir)?;
     let mut removed = 0usize;
     let mut rows_removed = 0u64;
@@ -293,7 +278,7 @@ pub fn prune_before(db_dir: &Path, cutoff_ts_ns: i64) -> Result<PruneReport, Seg
         if reader.manifest.max_ts_ns < cutoff_ts_ns {
             rows_removed += reader.manifest.rows as u64;
             bytes_freed += dir_disk_bytes(&d);
-            fs::remove_dir_all(&d)?;
+            remove_segment(db_dir, &d)?;
             removed += 1;
         } else {
             remaining += 1;
