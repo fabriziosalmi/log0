@@ -17,7 +17,7 @@ use crate::encoding::{
     count_i64_pair_range, count_ip_cidr_with_ts, count_ip_eq, count_uuid_or_str_eq, decode_i64_col,
     decode_null_bitmap, decode_rle_u8, decode_rle_u32, decode_ts_dod, get_varint_u64,
 };
-use crate::segment::{ChunkRef, SegmentError, SegmentReader};
+use crate::segment::{ChunkRef, EXTRA_KV, SegmentError, SegmentReader};
 use crate::skip_index::{ZoneMap, hash_bytes_64};
 use crate::template::{
     RAW_FALLBACK_TID, RegexShape, TemplateMatch, classify_template_regex,
@@ -63,15 +63,21 @@ pub struct QueryStats {
 }
 
 #[derive(Default)]
-struct AtomicStats {
-    blocks_total: AtomicU64,
-    blocks_scanned: AtomicU64,
+pub(crate) struct AtomicStats {
+    pub(crate) blocks_total: AtomicU64,
+    pub(crate) blocks_scanned: AtomicU64,
     chunks_decompressed: AtomicU64,
     bytes_read: AtomicU64,
 }
 
 impl AtomicStats {
-    fn snapshot(&self) -> QueryStats {
+    pub(crate) fn count_read(&self, chunk: &ChunkRef) {
+        self.chunks_decompressed.fetch_add(1, Ordering::Relaxed);
+        self.bytes_read
+            .fetch_add(u64::from(chunk.compressed_len), Ordering::Relaxed);
+    }
+
+    pub(crate) fn snapshot(&self) -> QueryStats {
         QueryStats {
             blocks_total: self.blocks_total.load(Ordering::Relaxed),
             blocks_scanned: self.blocks_scanned.load(Ordering::Relaxed),
@@ -121,11 +127,12 @@ impl Database {
     /// True if `field` has one of `types` in every segment that contains it. The typed kernels
     /// below decode a fixed physical layout, but types are inferred per segment.
     pub(crate) fn column_is(&self, field: &str, types: &[ColumnType]) -> bool {
-        self.segments.iter().all(|seg| {
-            seg.col_index
-                .get(field)
-                .is_none_or(|&i| types.contains(&seg.manifest.columns[i].col_type))
-        })
+        self.segments
+            .iter()
+            .all(|seg| match seg.col_index.get(field) {
+                Some(&i) => types.contains(&seg.manifest.columns[i].col_type),
+                None => !seg.col_index.contains_key(EXTRA_KV),
+            })
     }
 
     fn read_chunk_tracked(
@@ -133,10 +140,7 @@ impl Database {
         cref: &ChunkRef,
         stats: &AtomicStats,
     ) -> Result<Vec<u8>, SegmentError> {
-        stats.chunks_decompressed.fetch_add(1, Ordering::Relaxed);
-        stats
-            .bytes_read
-            .fetch_add(cref.compressed_len as u64, Ordering::Relaxed);
+        stats.count_read(cref);
         seg.read_chunk(cref)
     }
 
@@ -441,7 +445,10 @@ impl Database {
                             for (i, &tid) in tids.iter().enumerate() {
                                 if tpl_state[tid as usize] == TemplateMatch::CandidateNeedsParams {
                                     let full = if tid == RAW_FALLBACK_TID {
-                                        params[i].first().cloned().unwrap_or_default()
+                                        match params[i].first() {
+                                            Some(raw) => raw.clone(),
+                                            None => continue, // null
+                                        }
                                     } else {
                                         let refs: Vec<&str> =
                                             params[i].iter().map(String::as_str).collect();
@@ -465,7 +472,10 @@ impl Database {
                             let mut cnt = 0u64;
                             for (i, &tid) in tids.iter().enumerate() {
                                 let full = if tid == RAW_FALLBACK_TID {
-                                    params[i].first().cloned().unwrap_or_default()
+                                    match params[i].first() {
+                                        Some(raw) => raw.clone(),
+                                        None => continue, // null
+                                    }
                                 } else {
                                     let refs: Vec<&str> =
                                         params[i].iter().map(String::as_str).collect();
@@ -974,7 +984,10 @@ impl Database {
                             for r in candidate_rows {
                                 let tid = tids[r];
                                 let full = if tid == RAW_FALLBACK_TID {
-                                    params[r].first().cloned().unwrap_or_default()
+                                    match params[r].first() {
+                                        Some(raw) => raw.clone(),
+                                        None => continue, // null
+                                    }
                                 } else {
                                     let refs: Vec<&str> =
                                         params[r].iter().map(String::as_str).collect();

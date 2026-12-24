@@ -12,18 +12,17 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::column::{ChunkReader, Column};
 use crate::encoding::{
-    CodecError, MAX_CHUNK_RAW_LEN, compress_chunk, decode_bool_col, decode_dict_ip_col,
-    decode_dict_str_col, decode_f64_col, decode_i64_col, decode_ip_col, decode_raw_str_col,
-    decode_rle_u8, decode_rle_u32, decode_ts_dod, decode_uuid_or_str_col, decompress_chunk,
-    encode_bool_col, encode_dict_ip_col, encode_dict_str_col, encode_f64_col, encode_i64_col,
-    encode_ip_col, encode_raw_str_col, encode_rle_u8, encode_rle_u32, encode_ts_dod,
-    encode_uuid_or_str_col,
+    CodecError, MAX_CHUNK_RAW_LEN, compress_chunk, decode_rle_u8, decode_rle_u32, decode_ts_dod,
+    decompress_chunk, encode_bool_col, encode_dict_ip_col, encode_dict_str_col, encode_f64_col,
+    encode_i64_col, encode_ip_col, encode_raw_str_col, encode_rle_u8, encode_rle_u32,
+    encode_ts_dod, encode_uuid_or_str_col,
 };
 use crate::skip_index::{SplitBlockBloom, ZoneMap};
 use crate::template::{
-    RAW_FALLBACK_TID, TemplateEntry, TemplateTableBuilder, decode_template_ids,
-    decode_template_params, encode_template_ids, encode_template_params, reconstruct_template,
+    RAW_FALLBACK_TID, TemplateEntry, TemplateTableBuilder, encode_template_ids,
+    encode_template_params,
 };
 use crate::types::{
     CellValue, ColumnType, CompressionCodec, parse_canonical_ip, parse_canonical_uuid,
@@ -86,6 +85,17 @@ pub struct SegmentManifest {
     pub templates: Vec<TemplateEntry>,
     pub columns: Vec<ColumnSchema>,
     pub blocks: Vec<BlockMeta>,
+}
+
+/// Column holding, as a JSON object, the fields beyond the per-segment column limit.
+pub const EXTRA_KV: &str = "extra_kv";
+
+/// Name under which a field is stored: names of the fixed envelope are taken.
+fn column_name(field: String) -> String {
+    match field.as_str() {
+        "ts" | "stream" | "severity" | EXTRA_KV => field + "_field",
+        _ => field,
+    }
 }
 
 /// In-memory columnar staging buffer for one segment prior to sort + flush.
@@ -185,6 +195,7 @@ impl SegmentBuilder {
 
         let mut overflow: Option<serde_json::Map<String, serde_json::Value>> = None;
         for (name, val) in fields {
+            let name = column_name(name);
             if matches!(val, CellValue::Null) && !self.col_map.contains_key(&name) {
                 continue;
             }
@@ -205,7 +216,7 @@ impl SegmentBuilder {
                 Some(idx) => idx,
                 None => {
                     let idx = self.col_names.len();
-                    self.col_names.push("extra_kv".to_string());
+                    self.col_names.push(EXTRA_KV.to_string());
                     let mut vec = Vec::with_capacity(self.ts.capacity());
                     vec.resize(row_idx + 1, CellValue::Null);
                     self.col_values.push(vec);
@@ -221,6 +232,7 @@ impl SegmentBuilder {
     fn infer_column_type(name: &str, values: &[CellValue]) -> ColumnType {
         let mut saw_int = false;
         let mut saw_float = false;
+        let mut exact_as_float = true;
         let mut saw_bool = false;
         let mut saw_str = false;
 
@@ -234,7 +246,11 @@ impl SegmentBuilder {
         for v in values {
             match v {
                 CellValue::Null => {}
-                CellValue::Int64(_) => saw_int = true,
+                CellValue::Int64(v) => {
+                    saw_int = true;
+                    // `i64::MAX as f64` rounds up to 2^63, which casts back to `i64::MAX`.
+                    exact_as_float &= *v != i64::MAX && *v as f64 as i64 == *v;
+                }
                 CellValue::Float64(_) => saw_float = true,
                 CellValue::Bool(_) => saw_bool = true,
                 CellValue::Str(s) => {
@@ -259,7 +275,8 @@ impl SegmentBuilder {
         if !saw_str && !saw_float && !saw_bool && saw_int {
             return ColumnType::Int64;
         }
-        if !saw_str && !saw_bool && saw_float {
+        // Mixed integers and floats share a float column unless that would round an integer.
+        if !saw_str && !saw_bool && saw_float && exact_as_float {
             return ColumnType::Float64;
         }
         if !saw_str && !saw_int && !saw_float && saw_bool {
@@ -820,12 +837,15 @@ pub struct SegmentReader {
 impl SegmentReader {
     pub fn open(seg_dir: &Path) -> Result<Self, SegmentError> {
         let raw = fs::read(seg_dir.join("manifest.json"))?;
-        let manifest: SegmentManifest = serde_json::from_slice(&raw)?;
+        let mut manifest: SegmentManifest = serde_json::from_slice(&raw)?;
         if manifest.version != 2 {
             return Err(SegmentError::Invalid(format!(
                 "unsupported l0seg version {}",
                 manifest.version
             )));
+        }
+        for col in manifest.columns.iter_mut().filter(|c| c.name != EXTRA_KV) {
+            col.name = column_name(std::mem::take(&mut col.name));
         }
         let local_data_path = seg_dir.join("data.l0b");
         let remote_ptr_path = seg_dir.join("remote.json");
@@ -968,73 +988,21 @@ impl SegmentReader {
         let sevs = decode_rle_u8(&sev_raw, count)?;
         let severities: Vec<&'static str> = sevs.into_iter().map(u8_to_severity).collect();
 
-        let mut columns = Vec::with_capacity(self.manifest.columns.len());
-        for (c_idx, col_schema) in self.manifest.columns.iter().enumerate() {
-            let cells = match &blk.col_chunks[c_idx] {
-                None => vec![CellValue::Null; count],
-                Some(cref) => {
-                    let raw = self.read_chunk(cref)?;
-                    match col_schema.col_type {
-                        ColumnType::Int64 => decode_i64_col(&raw, count)?
-                            .into_iter()
-                            .map(|o| o.map_or(CellValue::Null, CellValue::Int64))
-                            .collect(),
-                        ColumnType::Float64 => decode_f64_col(&raw, count)?
-                            .into_iter()
-                            .map(|o| o.map_or(CellValue::Null, CellValue::Float64))
-                            .collect(),
-                        ColumnType::Bool => decode_bool_col(&raw, count)?
-                            .into_iter()
-                            .map(|o| o.map_or(CellValue::Null, CellValue::Bool))
-                            .collect(),
-                        ColumnType::IpAddr => decode_ip_col(&raw, count)?
-                            .into_iter()
-                            .map(|o| o.map_or(CellValue::Null, |ip| CellValue::Str(ip.to_string())))
-                            .collect(),
-                        ColumnType::DictIpAddr => decode_dict_ip_col(&raw, count)?
-                            .into_iter()
-                            .map(|o| o.map_or(CellValue::Null, |ip| CellValue::Str(ip.to_string())))
-                            .collect(),
-                        ColumnType::UuidOrStr => decode_uuid_or_str_col(&raw, count)?
-                            .into_iter()
-                            .map(|o| o.map_or(CellValue::Null, CellValue::Str))
-                            .collect(),
-                        ColumnType::DictString => decode_dict_str_col(&raw, count)?
-                            .into_iter()
-                            .map(|o| o.map_or(CellValue::Null, CellValue::Str))
-                            .collect(),
-                        ColumnType::RawString => decode_raw_str_col(&raw, count)?
-                            .into_iter()
-                            .map(|o| o.map_or(CellValue::Null, CellValue::Str))
-                            .collect(),
-                        ColumnType::TemplatedMsg => {
-                            let tids = decode_template_ids(&raw, count)?;
-                            let aux_ref = blk.col_aux_chunks[c_idx].as_ref().ok_or_else(|| {
-                                SegmentError::Invalid("missing template params chunk".into())
-                            })?;
-                            let raw_params = self.read_chunk(aux_ref)?;
-                            let params = decode_template_params(&raw_params, count)?;
-                            tids.into_iter()
-                                .zip(params)
-                                .map(|(tid, p)| {
-                                    if tid == RAW_FALLBACK_TID {
-                                        p.into_iter().next().map_or(CellValue::Null, CellValue::Str)
-                                    } else {
-                                        let refs: Vec<&str> =
-                                            p.iter().map(String::as_str).collect();
-                                        CellValue::Str(reconstruct_template(
-                                            &self.manifest.templates[tid as usize].pattern,
-                                            &refs,
-                                        ))
-                                    }
-                                })
-                                .collect()
-                        }
-                    }
-                }
-            };
-            columns.push((col_schema.name.clone(), cells));
-        }
+        let columns = self
+            .manifest
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(c_idx, schema)| {
+                let reader = ChunkReader {
+                    seg: self,
+                    stats: None,
+                };
+                let col = Column::decode(reader, block_idx, c_idx)?;
+                let cells = (0..count).map(|r| col.cell(r)).collect::<Result<_, _>>()?;
+                Ok((schema.name.clone(), cells))
+            })
+            .collect::<Result<_, SegmentError>>()?;
 
         Ok(DecodedBlock {
             ts,

@@ -6,10 +6,10 @@ use std::net::TcpStream;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use log0_core::time::format_rfc3339_ns;
-use log0_core::{Database, OutputStage, QueryOptions, QueryOutput, parse_query};
+use log0_core::time::parse_rfc3339_ns;
+use log0_core::{Database, parse_query};
 use serde::Serialize;
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 #[derive(Debug, Serialize)]
 pub struct OpenObserveExportReport {
@@ -180,59 +180,31 @@ pub fn export_to_openobserve(
         Ok(())
     };
 
-    if let Some(filter) = query_filter {
-        let mut plan = parse_query(filter)?;
-        plan.stage = OutputStage::Rows { limit: usize::MAX };
-        let (out, _stats) = db.execute_plan(&plan, QueryOptions::default())?;
-        if let QueryOutput::Rows { rows } = out {
-            for mut row in rows {
-                if let Value::Object(ref mut obj) = row
-                    && let Some(ts_str) = obj.get("ts").and_then(|v| v.as_str())
-                    && let Some(ts_ns) = log0_core::time::parse_rfc3339_ns(ts_str)
-                {
-                    obj.insert("_timestamp".to_string(), Value::from(ts_ns / 1_000));
-                }
-                serde_json::to_writer(&mut batch_buf, &row)?;
-                batch_buf.push(b'\n');
-                rows_exported += 1;
-                batch_count += 1;
-                if batch_count >= batch_cap {
-                    flush_batch(&mut batch_buf, &mut batch_count)?;
-                }
+    let filters = match query_filter {
+        Some(q) => parse_query(q)?.filters,
+        None => Vec::new(),
+    };
+    db.for_each_row(
+        &filters,
+        |mut row| -> Result<(), Box<dyn std::error::Error>> {
+            if let Value::Object(obj) = &mut row
+                && let Some(ts_ns) = obj
+                    .get("ts")
+                    .and_then(Value::as_str)
+                    .and_then(parse_rfc3339_ns)
+            {
+                obj.insert("_timestamp".to_string(), Value::from(ts_ns / 1_000));
             }
-        }
-    } else {
-        for seg in &db.segments {
-            for b_idx in 0..seg.manifest.blocks.len() {
-                let blk = seg.read_block(b_idx)?;
-                for i in 0..blk.ts.len() {
-                    let mut obj = Map::with_capacity(blk.columns.len() + 4);
-                    obj.insert("_timestamp".to_string(), Value::from(blk.ts[i] / 1_000));
-                    obj.insert(
-                        "ts".to_string(),
-                        Value::String(format_rfc3339_ns(blk.ts[i])),
-                    );
-                    obj.insert("stream".to_string(), Value::String(blk.streams[i].clone()));
-                    obj.insert(
-                        "severity".to_string(),
-                        Value::String(blk.severities[i].to_string()),
-                    );
-                    for (col_name, vals) in &blk.columns {
-                        if !matches!(vals[i], log0_core::CellValue::Null) {
-                            obj.insert(col_name.clone(), vals[i].to_json());
-                        }
-                    }
-                    serde_json::to_writer(&mut batch_buf, &Value::Object(obj))?;
-                    batch_buf.push(b'\n');
-                    rows_exported += 1;
-                    batch_count += 1;
-                    if batch_count >= batch_cap {
-                        flush_batch(&mut batch_buf, &mut batch_count)?;
-                    }
-                }
+            serde_json::to_writer(&mut batch_buf, &row)?;
+            batch_buf.push(b'\n');
+            rows_exported += 1;
+            batch_count += 1;
+            if batch_count >= batch_cap {
+                flush_batch(&mut batch_buf, &mut batch_count)?;
             }
-        }
-    }
+            Ok(())
+        },
+    )?;
 
     flush_batch(&mut batch_buf, &mut batch_count)?;
 

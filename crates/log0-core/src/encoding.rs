@@ -571,7 +571,26 @@ pub fn encode_dict_str_col(values: &[Option<&str>]) -> Vec<u8> {
     out
 }
 
+/// Code of a null row in a decoded dictionary column.
+pub const NULL_CODE: u32 = u32::MAX;
+
+fn resolve_codes<T: Clone>(dict: &[T], codes: &[u32]) -> Vec<Option<T>> {
+    codes
+        .iter()
+        .map(|&c| dict.get(c as usize).cloned())
+        .collect()
+}
+
 pub fn decode_dict_str_col(buf: &[u8], count: usize) -> Result<Vec<Option<String>>, CodecError> {
+    let (dict, codes) = decode_dict_str_codes(buf, count)?;
+    Ok(resolve_codes(&dict, &codes))
+}
+
+/// Decodes a string dictionary column without expanding it: `(dictionary, code per row)`.
+pub fn decode_dict_str_codes(
+    buf: &[u8],
+    count: usize,
+) -> Result<(Vec<String>, Vec<u32>), CodecError> {
     let mut pos = 0;
     let present = decode_null_bitmap(buf, count, &mut pos)?;
     let dict_len = get_varint_u64(buf, &mut pos)? as usize;
@@ -618,13 +637,15 @@ pub fn decode_dict_str_col(buf: &[u8], count: usize) -> Result<Vec<Option<String
                 4 => get_varint_u64(buf, &mut pos)? as usize,
                 _ => return Err(CodecError::Corrupt("invalid dict width")),
             };
-            let entry = dict.get(id).ok_or(CodecError::Corrupt("dict id OOB"))?;
-            out.push(Some(entry.clone()));
+            if id >= dict.len() {
+                return Err(CodecError::Corrupt("dict id OOB"));
+            }
+            out.push(id as u32);
         } else {
-            out.push(None);
+            out.push(NULL_CODE);
         }
     }
-    Ok(out)
+    Ok((dict, out))
 }
 
 pub fn encode_raw_str_col(values: &[Option<&str>]) -> Vec<u8> {
@@ -1081,6 +1102,15 @@ fn parse_dict_ip_header(buf: &[u8], count: usize) -> Result<DictIpHeader<'_>, Co
 }
 
 pub fn decode_dict_ip_col(buf: &[u8], count: usize) -> Result<Vec<Option<IpAddr>>, CodecError> {
+    let (dict, codes) = decode_dict_ip_codes(buf, count)?;
+    Ok(resolve_codes(&dict, &codes))
+}
+
+/// Decodes an IP dictionary column without expanding it: `(dictionary, code per row)`.
+pub fn decode_dict_ip_codes(
+    buf: &[u8],
+    count: usize,
+) -> Result<(Vec<IpAddr>, Vec<u32>), CodecError> {
     let (present, _nn, dict, width, id_bytes) = parse_dict_ip_header(buf, count)?;
     let mut out = Vec::with_capacity(count);
     let mut idx = 0usize;
@@ -1092,13 +1122,15 @@ pub fn decode_dict_ip_col(buf: &[u8], count: usize) -> Result<Vec<Option<IpAddr>
                 u32::from_le_bytes(id_bytes[idx * 4..idx * 4 + 4].try_into().unwrap()) as usize
             };
             idx += 1;
-            let ip = *dict.get(id).ok_or(CodecError::Corrupt("dict_ip id OOB"))?;
-            out.push(Some(ip));
+            if id >= dict.len() {
+                return Err(CodecError::Corrupt("dict_ip id OOB"));
+            }
+            out.push(id as u32);
         } else {
-            out.push(None);
+            out.push(NULL_CODE);
         }
     }
-    Ok(out)
+    Ok((dict, out))
 }
 
 /// Dictionary-first exact IP counter: finds target in small block dictionary once,
