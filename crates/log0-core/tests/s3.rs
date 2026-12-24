@@ -21,6 +21,8 @@ const OK: usize = 0;
 const LOSE_RESPONSE: usize = 1;
 /// Accepts connections and closes them.
 const DOWN: usize = 2;
+/// Reads the request, then closes the connection.
+const NO_RESPONSE: usize = 3;
 
 #[derive(Default)]
 struct FakeS3 {
@@ -57,6 +59,9 @@ impl FakeS3 {
                 let len = header("content-length: ").map_or(0, |v| v.parse().unwrap());
                 let mut body = vec![0; len];
                 reader.read_exact(&mut body).unwrap();
+                if mode == NO_RESPONSE {
+                    continue;
+                }
                 let mut request = head[0].split(' ');
                 let (method, path) = (request.next().unwrap(), request.next().unwrap());
                 let mut objects = server.objects.lock().unwrap();
@@ -173,13 +178,15 @@ fn objects_go_away_with_their_segments() {
     assert!(db.files("data.l0b").is_empty());
     assert_eq!((s3.count(), db.count()), (2, 2));
 
-    // While S3 is down, one attempt is enough to know.
-    s3.set(DOWN);
-    let before = s3.connections.load(Ordering::SeqCst);
-    let rep = prune_before(&db.0, i64::MAX).unwrap();
-    assert_eq!((rep.segments_removed, rep.s3_deletes_pending), (2, 2));
-    assert!(rep.s3_error.is_some());
-    assert_eq!(s3.connections.load(Ordering::SeqCst) - before, 1);
+    // While S3 is down, one attempt is enough to know, however the connection ends.
+    for (mode, removed) in [(DOWN, 2), (NO_RESPONSE, 0)] {
+        s3.set(mode);
+        let before = s3.connections.load(Ordering::SeqCst);
+        let rep = prune_before(&db.0, i64::MAX).unwrap();
+        assert_eq!((rep.segments_removed, rep.s3_deletes_pending), (removed, 2));
+        assert!(rep.s3_error.is_some());
+        assert_eq!(s3.connections.load(Ordering::SeqCst) - before, 1);
+    }
     assert_eq!((s3.count(), db.count()), (2, 0));
     s3.set(OK);
     let trash = empty_trash(&db.0).unwrap();
