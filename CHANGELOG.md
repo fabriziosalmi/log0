@@ -21,6 +21,7 @@ All notable changes to `log0` are documented in this file.
 - `log0 ingest -` stores rows every `--flush-secs` (default 5), and on Ctrl-C or SIGTERM, so it can follow a live stream (`tail -F app.log | log0 ingest --db logs -`).
 - Metrics `log0_wal_errors_total`, `log0_rejected_rows_total`, and `log0_buffered_rows`.
 - Query language: `!=`, `!~`, `!=~`, `NOT`, `OR`, parentheses, `not in`, and `not contains`. A negated term is the exact complement, so rows without the field match it.
+- `extraEnv` in the Helm chart, and `/etc/log0/environment` for the systemd unit, for example for `LOG0_AUTH_TOKEN`.
 
 ### Fixed: segments lost, duplicated, or hidden
 - A crash or an error during compaction could leave rows both in the merged segment and in its sources, or in neither. A merged segment now replaces its sources in one atomic step.

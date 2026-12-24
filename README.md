@@ -1,6 +1,6 @@
 # log0
 
-**Fast, tiny, zero-config log search in a single ~2 MB binary.**
+**Fast, tiny, zero-config log search in a single small binary (~3 MB download).**
 
 `log0` stores and searches hundreds of millions of log lines on one machine without a cluster, without schemas, and without gigabytes of RAM. It compresses 42 GB of raw JSON logs down to **3.5 GB on disk**, ingests over **600,000 lines per second**, and answers searches in **milliseconds** while staying under **500 MB of memory**.
 
@@ -61,20 +61,45 @@ LOG0_AUTH_TOKEN="your-secret-token" log0 serve --db ./my-logs --listen 0.0.0.0:9
 
 > Security note: for internet-facing or untrusted networks, always enable `--auth-token` (`LOG0_AUTH_TOKEN`) and terminate TLS via a reverse proxy (Caddy/Nginx) or private mesh (Tailscale/WireGuard). The minimal built-in S3 and OpenObserve HTTP clients use `http://` (intended for private networks, localhost, or a local TLS tunnel).
 
-Send logs via any standard protocol (all HTTP endpoints support transparent `gzip` and `zstd` compression):
+Send logs via any standard protocol (compressed with `gzip`, `zstd`, `deflate`, or `snappy` if you like):
 
 | Protocol | Endpoint | Works With |
 | :--- | :--- | :--- |
 | NDJSON / CLF / Plain text | `POST /insert/ndjson` | `curl`, Vector, Fluent Bit |
-| Elasticsearch / OpenSearch Bulk | `POST /_bulk`, `POST /api/{org}/_bulk` | Filebeat, Logstash, Vector |
+| Elasticsearch / OpenSearch Bulk | `POST /_bulk`, `POST /{index}/_bulk`, `POST /api/{org}/_bulk` | Filebeat, Logstash, Vector, Fluent Bit |
 | OpenObserve JSON / Multi / OTLP | `POST /api/{org}/{stream}/_json`, `/_multi`, `/api/{org}/v1/logs` | OpenObserve shippers, Alert Webhooks |
-| Grafana Loki Push & Query | `POST /loki/api/v1/push`, `GET /loki/api/v1/query_range` | Grafana, Promtail, Alloy |
-| OpenTelemetry Logs | `POST /v1/logs` (OTLP/HTTP JSON) | OTel Collector |
+| Loki push (protobuf or JSON) | `POST /loki/api/v1/push` | Promtail, Alloy, Vector, Fluent Bit |
+| Loki queries | `/loki/api/v1/query_range`, `/query`, `/labels`, `/label/{name}/values`, `/series` | Grafana, `logcli` |
+| OpenTelemetry Logs | `POST /v1/logs` (OTLP/HTTP, protobuf or JSON) | OTel Collector and SDKs |
 | Syslog | UDP `:5514` | `rsyslog`, firewalls, routers |
 | Prometheus Metrics | `GET /metrics` | Prometheus, VictoriaMetrics |
 | AI Agents (MCP) | `log0 mcp --db ./my-logs` | Claude, Cursor, Antigravity |
 
-Ready-to-copy configs for **Vector**, **Fluent Bit**, **OTel Collector**, **Caddy**, and **rsyslog** (including shadow/mirror setups) are in [examples/shippers/](examples/shippers/).
+Ready-to-copy configs for **Vector**, **Fluent Bit**, **Promtail**, **Alloy**, **Filebeat**, **Logstash**, **OTel Collector**, **Caddy**, and **rsyslog** (including shadow/mirror setups) are in [examples/shippers/](examples/shippers/). With `--auth-token`, clients that cannot send a bearer token send it as the password of a user with any name.
+
+### Query Language
+
+```text
+status>=500 stream=edge/caddy                      # terms are ANDed
+severity=error OR (status=404 uri=~"^/api/")       # OR, parentheses, regular expressions
+msg~"timed out" NOT client_ip in 10.0.0.0/8        # phrases, CIDR ranges, negation
+status!=200 ts>=2026-01-01T00:00:00Z | topk 10 uri # then: count, topk, histogram 5m, limit 50
+```
+
+A negated term matches exactly the rows that the term does not, including those without the field.
+
+Grafana and `logcli` use LogQL. `log0` supports stream selectors, line filters, label filters, `| json` and `| logfmt` (fields are extracted when rows arrive), `count_over_time`, `rate`, aggregations, and arithmetic. It answers with an error to what it does not support, such as `| line_format`, `| unwrap`, or live tailing. Every field can be used as a label.
+
+---
+
+## Durability and Retention
+
+- **Nothing acknowledged is lost**: `log0 serve` answers an ingestion request once its rows are on disk in a write-ahead log. After a crash or power failure, the next start recovers them, exactly once. If it cannot store rows, for example on a full disk, it answers `503` and shippers retry. Syslog over UDP has no acknowledgements, so it can still lose messages.
+- **Trade durability for speed** with `--wal-sync os` (safe if the process crashes, not on power failure) or `--wal-sync off`. With the default, `always`, shippers that send one request at a time gain the most from larger batches.
+- **Delete old data** with `log0 serve --retention 30d`, or once with `log0 prune --db ./my-logs --older-than 30d`. Objects archived to S3 are deleted too. Whole segments are dropped, so some rows stay a little longer.
+- **One `serve` per directory**, but `log0 ingest`, `compact`, `prune`, `archive`, and `query` can run next to it. New rows become visible to queries, also in `serve`, within `--flush-secs`.
+
+To follow a file without a shipper, use `tail -F app.log | log0 ingest --db ./my-logs -`.
 
 ---
 
@@ -122,7 +147,7 @@ Run independent `log0` nodes close to your servers and query them together from 
 log0 serve --db ./node1 --listen 0.0.0.0:9420 --peers node2:9420,node3:9420
 ```
 
-Queries fan out in parallel and merge deterministically (`count`, `topk`, `histogram`, and chronological `rows`). If a peer is unreachable, responses explicitly flag `"partial": true` and list `failed_peers` (or return HTTP `502` with `--peer-strict`).
+Queries, from Grafana too, fan out in parallel and merge deterministically (`count`, `topk`, `histogram`, and chronological `rows`). If a peer is unreachable, responses explicitly flag `"partial": true` and list `failed_peers` (or return HTTP `502` with `--peer-strict`).
 
 ### S3 Cold Tiering (`log0 archive`)
 
@@ -139,7 +164,7 @@ In end-to-end tests against Garage S3 (1M rows), `log0 archive` freed **93.6% of
 
 ## Benchmarks
 
-All results below are measured on deterministic corpora (`SplitMix64`, seed `42`) and verified **10/10 exact** against a streaming reference oracle (`log0-bench oracle`).
+All results below are from version 1.0.0, before the write-ahead log, and are measured on deterministic corpora (`SplitMix64`, seed `42`) and verified **10/10 exact** against a streaming reference oracle (`log0-bench oracle`).
 
 ### 1. Head-to-Head on 1,000,000 Rows (Apple M4 Pro, HTTP Loopback)
 

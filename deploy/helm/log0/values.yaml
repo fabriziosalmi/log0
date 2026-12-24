@@ -24,6 +24,11 @@ resources:
 extraArgs:
   - --flush-secs=5
   - --compact-interval-secs=300
+  # Delete logs older than this, so that they never fill the volume.
+  # - --retention=30d
+
+# For example LOG0_AUTH_TOKEN from a secret.
+extraEnv: []
 
 networkPolicy:
   enabled: true

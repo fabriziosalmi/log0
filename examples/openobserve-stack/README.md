@@ -13,10 +13,10 @@ docker compose up -d --build
 
 Any shipper already configured for OpenObserve (`Vector`, `Fluent Bit`, `OTel Collector`) can target `log0` directly with zero config changes:
 
-- `POST /api/{org}/{stream}/_json` (JSON array, supports `gzip` / `zstd`)
-- `POST /api/{org}/{stream}/_multi` (NDJSON, supports `gzip` / `zstd`)
+- `POST /api/{org}/{stream}/_json` (JSON array)
+- `POST /api/{org}/{stream}/_multi` (NDJSON)
 - `POST /api/{org}/_bulk` (Bulk NDJSON)
-- `POST /api/{org}/v1/logs` (OTLP/HTTP JSON)
+- `POST /api/{org}/v1/logs` (OTLP/HTTP, protobuf or JSON)
 
 ```bash
 curl -sS -X POST http://127.0.0.1:9420/api/default/waf/_json \
