@@ -4,6 +4,7 @@
 mod engine;
 mod gostring;
 mod ingest;
+mod loki_api;
 mod mcp;
 mod openobserve;
 mod peers;
@@ -357,6 +358,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             match format {
                 OutputFormat::Ndjson => match &output {
+                    QueryOutput::Series { .. } => unreachable!("not in the query language"),
                     QueryOutput::Rows { rows } => {
                         for r in rows {
                             println!("{}", serde_json::to_string(r)?);
@@ -381,6 +383,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             println!("{b},{c}");
                         }
                     }
+                    QueryOutput::Series { .. } => unreachable!("not in the query language"),
                     QueryOutput::Rows { rows } => {
                         for r in rows {
                             println!("{}", serde_json::to_string(r)?);
@@ -407,6 +410,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             println!("  ... ({} more buckets)", buckets.len() - 20);
                         }
                     }
+                    QueryOutput::Series { .. } => unreachable!("not in the query language"),
                     QueryOutput::Rows { rows } => {
                         for r in rows {
                             println!("{}", serde_json::to_string(r)?);

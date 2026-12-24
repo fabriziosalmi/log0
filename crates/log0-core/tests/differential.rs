@@ -7,12 +7,14 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::net::Ipv4Addr;
+use std::path::Path;
 
 use log0_core::ql::CmpOp;
 use log0_core::time::{format_rfc3339_ns, parse_rfc3339_ns};
 use log0_core::{
-    Database, IngestConfig, OutputStage, Predicate, QueryOptions, QueryOutput, QueryPlan, RowOrder,
-    ingest_ndjson_reader, parse_query,
+    Database, GroupLabel, IngestConfig, LINE_FIELD, OutputStage, Predicate, QueryOptions,
+    QueryOutput, QueryPlan, RowOrder, Series, SeriesSpec, ingest_ndjson_reader, parse_query,
+    row_line,
 };
 use regex::Regex;
 use serde_json::{Map, Value, json};
@@ -199,6 +201,7 @@ fn render(p: &Predicate) -> String {
         Predicate::Not(inner) => format!("NOT {}", render(inner)),
         Predicate::And(all) => join(all, " "),
         Predicate::Or(any) => join(any, " OR "),
+        Predicate::Exists { .. } => unreachable!("not in the query language"),
     }
 }
 
@@ -220,7 +223,11 @@ fn regex(pattern: &str) -> Regex {
 }
 
 fn naive(p: &Predicate, row: &Value) -> bool {
-    let field = |f: &str| row.get(f);
+    let line = Value::String(row_line(row));
+    let field = |f: &str| match f {
+        LINE_FIELD => Some(&line),
+        _ => row.get(f),
+    };
     let cmp = |op: &CmpOp, o: Option<std::cmp::Ordering>| {
         use std::cmp::Ordering::*;
         o.is_some_and(|o| match op {
@@ -268,6 +275,7 @@ fn naive(p: &Predicate, row: &Value) -> bool {
         Predicate::Not(inner) => !naive(inner, row),
         Predicate::And(all) => all.iter().all(|p| naive(p, row)),
         Predicate::Or(any) => any.iter().any(|p| naive(p, row)),
+        Predicate::Exists { field: f } => field(f).is_some(),
     }
 }
 
@@ -299,10 +307,9 @@ fn random_filters_match_a_naive_scan_3() {
     check(0xD1B5_4A32_D192_ED03);
 }
 
-fn check(seed: u64) {
-    let mut rng = Rng(seed);
-    let dir = std::env::temp_dir().join(format!("log0-diff-{seed}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+/// Ingests random rows into `dir` and returns them.
+fn random_db(rng: &mut Rng, dir: &Path) -> Vec<Value> {
+    let _ = std::fs::remove_dir_all(dir);
     let mut rows: Vec<Value> = Vec::new();
     for segment in 0..6 {
         let mut data = String::new();
@@ -316,7 +323,7 @@ fn check(seed: u64) {
             for f in &FIELDS[..11] {
                 // Some fields are often missing, and `rare` is absent from most segments.
                 if rng.below(6) > 0 && (*f != "rare" || segment == 3) {
-                    obj.insert((*f).into(), value(&mut rng, f, segment % 3));
+                    obj.insert((*f).into(), value(rng, f, segment % 3));
                 }
             }
             let row = Value::Object(obj);
@@ -329,8 +336,15 @@ fn check(seed: u64) {
             max_columns: if segment % 2 == 0 { 256 } else { 6 },
             ..IngestConfig::default()
         };
-        ingest_ndjson_reader(&mut data.as_bytes(), &dir, &cfg).unwrap();
+        ingest_ndjson_reader(&mut data.as_bytes(), dir, &cfg).unwrap();
     }
+    rows
+}
+
+fn check(seed: u64) {
+    let mut rng = Rng(seed);
+    let dir = std::env::temp_dir().join(format!("log0-diff-{seed}-{}", std::process::id()));
+    let rows = random_db(&mut rng, &dir);
     let db = Database::open(&dir).unwrap();
     let no_pruning = QueryOptions {
         enable_zone_maps: false,
@@ -419,5 +433,111 @@ fn check(seed: u64) {
         }
     }
     assert!(non_trivial > 800, "only {non_trivial} selective filters");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What only the Loki API uses: `Exists`, the line of a row, and counts in sliding windows.
+#[test]
+fn series_match_a_naive_count() {
+    let mut rng = Rng(0xA076_1D64_78BD_642F);
+    let dir = std::env::temp_dir().join(format!("log0-diff-series-{}", std::process::id()));
+    let rows = random_db(&mut rng, &dir);
+    let db = Database::open(&dir).unwrap();
+    let ts_of = |row: &Value| parse_rfc3339_ns(row["ts"].as_str().unwrap()).unwrap();
+    let mut counted = 0;
+    for round in 0..1500 {
+        let depth = round % 3;
+        let mut pred = tree(&mut rng, &rows, depth);
+        if rng.below(2) == 0 {
+            let field = rng.pick(&["rare", "msg", "uri", "stream", "missing", LINE_FIELD]);
+            let exists = Predicate::Exists {
+                field: field.into(),
+            };
+            pred = Predicate::Or(vec![pred, Predicate::Not(Box::new(exists))]);
+        }
+        if rng.below(2) == 0 {
+            let field = LINE_FIELD.to_string();
+            let on_line = match rng.below(3) {
+                0 => Predicate::Contains {
+                    field,
+                    substring: rng
+                        .pick(&["timeout", "status\":404", "é", " end", "4"])
+                        .into(),
+                },
+                1 => Predicate::Regex {
+                    field,
+                    pattern: rng
+                        .pick(&["^retry", r"after \d+ms\.$", r"^\{.*api", "^$"])
+                        .into(),
+                },
+                _ => Predicate::Eq {
+                    field,
+                    value: rng.pick(&["plain", "42", ""]).into(),
+                },
+            };
+            pred = Predicate::And(vec![pred, on_line]);
+        }
+        let second = 1_000_000_000;
+        let fields = |rng: &mut Rng, n: usize| -> Vec<String> {
+            let all = ["stream", "severity", "host", "status", "msg", "rare", "ok"];
+            (0..n).map(|_| rng.pick(&all).to_string()).collect()
+        };
+        let by: Vec<GroupLabel> = (0..rng.below(3))
+            .map(|i| {
+                let n = 1 + rng.below(2);
+                GroupLabel {
+                    name: format!("l{i}"),
+                    fields: fields(&mut rng, n),
+                }
+            })
+            .collect();
+        let spec = SeriesSpec {
+            start_ns: T0 + rng.below(800) as i64 * second - 100 * second,
+            step_ns: rng.pick(&[1, 7, 60, 333]) * second,
+            points: 1 + rng.below(20),
+            range_ns: rng.pick(&[1, 10, 60, 500]) * second,
+            by: by.clone(),
+        };
+
+        let mut expected: BTreeMap<Vec<String>, BTreeMap<usize, u64>> = BTreeMap::new();
+        for row in rows.iter().filter(|r| naive(&pred, r)) {
+            let label = |l: &GroupLabel| {
+                l.fields
+                    .iter()
+                    .find_map(|f| row.get(f))
+                    .map_or(String::new(), text)
+            };
+            let labels: Vec<String> = by.iter().map(label).collect();
+            for i in 0..spec.points {
+                let t = spec.start_ns + i as i64 * spec.step_ns;
+                if t - spec.range_ns < ts_of(row) && ts_of(row) <= t {
+                    *expected
+                        .entry(labels.clone())
+                        .or_default()
+                        .entry(i)
+                        .or_default() += 1;
+                }
+            }
+        }
+        let expected: Vec<Series> = expected
+            .into_iter()
+            .map(|(labels, points)| Series {
+                labels,
+                points: points.into_iter().collect(),
+            })
+            .collect();
+        counted += usize::from(expected.len() > 1);
+        let plan = QueryPlan {
+            filters: vec![pred],
+            stage: OutputStage::Series(spec),
+        };
+        let QueryOutput::Series { series } =
+            db.execute_plan(&plan, QueryOptions::default()).unwrap().0
+        else {
+            panic!()
+        };
+        assert_eq!(series, expected, "{plan:?}");
+    }
+    assert!(counted > 300, "only {counted} queries with several series");
     let _ = std::fs::remove_dir_all(&dir);
 }

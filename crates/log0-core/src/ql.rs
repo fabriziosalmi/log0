@@ -56,6 +56,10 @@ pub enum Predicate {
     Not(Box<Predicate>),
     And(Vec<Predicate>),
     Or(Vec<Predicate>),
+    /// The row has the field.
+    Exists {
+        field: String,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -64,6 +68,25 @@ pub enum OutputStage {
     TopK { k: usize, field: String },
     Histogram { bucket_secs: i64 },
     Rows { limit: usize },
+    Series(SeriesSpec),
+}
+
+/// Counts rows per group in sliding windows. Point `i` covers `(t - range_ns, t]`, where `t` is
+/// `start_ns + i * step_ns`. The filters should select that time span.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SeriesSpec {
+    pub start_ns: i64,
+    pub step_ns: i64,
+    pub points: usize,
+    pub range_ns: i64,
+    pub by: Vec<GroupLabel>,
+}
+
+/// The value of the first of `fields` that a row has, or the empty string.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct GroupLabel {
+    pub name: String,
+    pub fields: Vec<String>,
 }
 
 /// `filters` are implicitly ANDed.
@@ -89,6 +112,16 @@ pub enum QueryOutput {
     Rows {
         rows: Vec<serde_json::Value>,
     },
+    Series {
+        series: Vec<Series>,
+    },
+}
+
+/// One group of `SeriesSpec`: a value per label, and the non-zero points as `(index, count)`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Series {
+    pub labels: Vec<String>,
+    pub points: Vec<(usize, u64)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

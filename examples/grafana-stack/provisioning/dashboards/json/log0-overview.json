@@ -1,7 +1,10 @@
 {
   "uid": "log0-overview",
   "title": "log0 - Live Logs Overview",
-  "tags": ["log0", "logs"],
+  "tags": [
+    "log0",
+    "logs"
+  ],
   "timezone": "browser",
   "schemaVersion": 39,
   "version": 1,
@@ -12,11 +15,54 @@
   },
   "panels": [
     {
+      "id": 3,
+      "type": "timeseries",
+      "title": "Logs by severity",
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      },
+      "datasource": {
+        "type": "loki",
+        "uid": "log0-loki"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (severity) (count_over_time({stream=~\".+\"} [$__auto]))",
+          "legendFormat": "{{severity}}",
+          "queryType": "range"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "drawStyle": "bars",
+            "fillOpacity": 80,
+            "stacking": {
+              "mode": "normal"
+            }
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
       "id": 1,
       "type": "logs",
       "title": "All Recent Logs",
-      "gridPos": { "h": 12, "w": 24, "x": 0, "y": 0 },
-      "datasource": { "type": "loki", "uid": "log0-loki" },
+      "gridPos": {
+        "h": 12,
+        "w": 24,
+        "x": 0,
+        "y": 8
+      },
+      "datasource": {
+        "type": "loki",
+        "uid": "log0-loki"
+      },
       "targets": [
         {
           "refId": "A",
@@ -37,8 +83,16 @@
       "id": 2,
       "type": "logs",
       "title": "Error Logs (severity=error)",
-      "gridPos": { "h": 10, "w": 24, "x": 0, "y": 12 },
-      "datasource": { "type": "loki", "uid": "log0-loki" },
+      "gridPos": {
+        "h": 10,
+        "w": 24,
+        "x": 0,
+        "y": 20
+      },
+      "datasource": {
+        "type": "loki",
+        "uid": "log0-loki"
+      },
       "targets": [
         {
           "refId": "A",
