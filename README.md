@@ -117,9 +117,10 @@ Download the latest release tarball and `SHA256SUMS.txt` from [GitHub Releases](
 ### Docker (Distroless, Non-Root, ~55 MB)
 
 ```bash
-docker build -t log0:local .
-docker run --rm -p 9420:9420 -p 5514:5514/udp -v log0-data:/data log0:local
+docker run --rm -p 9420:9420 -p 5514:5514/udp -v log0-data:/data ghcr.io/fabriziosalmi/log0:1.1.0
 ```
+
+The image holds the binaries of the release, for `amd64` and `arm64`. To build it from source, use `docker build -t log0:local .`
 
 ### Build from Source
 
@@ -133,7 +134,7 @@ cargo build --release -p log0-cli
 ### Production Deployment Assets
 
 - **systemd (hardened)**: [deploy/systemd/log0.service](deploy/systemd/log0.service)
-- **Kubernetes / Helm**: [deploy/helm/log0/](deploy/helm/log0/). No image is published yet: build it as above, push it to your registry, and set `image.repository` and `image.tag`.
+- **Kubernetes / Helm**: [deploy/helm/log0/](deploy/helm/log0/)
 - **Homebrew formula**: [deploy/homebrew/log0.rb](deploy/homebrew/log0.rb)
 - **OpenObserve bidirectional stack**: [examples/openobserve-stack/](examples/openobserve-stack/) (`log0 serve` OpenObserve-compatible ingestion + `log0 export` with `zstd` to OpenObserve `/_multi`)
 
