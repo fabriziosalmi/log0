@@ -4,13 +4,16 @@ All notable changes to `log0` are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- Query language: `!=`, `!~`, `!=~`, `NOT`, `OR`, parentheses, `not in`, and `not contains`. A negated term is the exact complement, so rows without the field match it.
+
 ### Fixed: queries returning wrong results
 - Template pruning dropped matching rows when a `msg~` phrase spanned a variable token (`msg~"after 9 seconds"`) and for some `uri=~` regexes. Pruning is now checked by a differential test against a naive scan.
 - Fast paths assumed column types: `trace_id=`, `client_ip=`, `topk client_ip`, and `latency_ms>X status>=Y` failed or returned 0 when the inferred type differed (repeated IDs, `-` as IP, fractional latencies).
 - Numeric comparisons now work on float columns and on columns whose type drifted to text, and accept fractional literals (`duration>0.5`).
 - Operators inside quoted values (`msg~"a>=b"`) and backslashes in regexes (`uri=~"/\d+$"`) are read literally.
 - `severity` matching is case-insensitive and accepts aliases; `severity` and `stream` work with `~` and `=~`.
-- `!=` and `!~` are rejected instead of silently matching nothing. `limit 0` returns no rows. `topk` no longer counts rows without the field.
+- `!=` no longer silently matches nothing (see "Added"). `limit 0` returns no rows. `topk` no longer counts rows without the field.
 
 ### Fixed: ingestion
 - Timestamps with a UTC offset, `@timestamp`/`_timestamp`/`timestamp`/`time`, numeric epochs in s/ms/us/ns (including Caddy's fractional `ts`), and CLF dates are honored. Rows without a usable timestamp get the ingestion time instead of 1970.

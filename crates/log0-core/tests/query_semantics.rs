@@ -150,10 +150,71 @@ fn query_syntax() {
     ] {
         assert_eq!(db.count(filter), expected, "{filter}");
     }
-    for invalid in ["status!=1", "msg!~x", "=x", "status>abc", "status>nan"] {
+    for invalid in [
+        "=x",
+        "status>abc",
+        "status>nan",
+        "!status=1",
+        "status!1",
+        "status!>1",
+        "(status=1",
+        "(status=1))",
+        "()",
+        "NOT",
+        "OR status=1",
+        "status=1 OR",
+        "status=1 AND",
+        "status=1 AND OR status=2",
+    ] {
         assert!(parse_query(invalid).is_err(), "{invalid}");
     }
+    for deep in ["(".repeat(1_000_000), "NOT ".repeat(1_000_000)] {
+        assert!(parse_query(&format!("{deep}a=1")).is_err());
+    }
     assert!(db.rows("* | limit 0").is_empty());
+}
+
+#[test]
+fn negation_disjunction_and_grouping() {
+    let db = TestDb::with(
+        "bool",
+        &[
+            r#"{"ts":"2026-01-01T00:00:01Z","stream":"a","severity":"error","ip":"10.0.0.1","status":200,"msg":"up or down","uri":"/a"}"#,
+            r#"{"ts":"2026-01-01T00:00:02Z","stream":"a","severity":"info","ip":"192.168.0.1","status":404,"msg":"timeout 7","uri":"/(b)"}"#,
+            r#"{"ts":"2026-01-01T00:00:03Z","stream":"b","severity":"warn","status":500,"msg":"NOT here"}"#,
+            r#"{"ts":"2026-01-01T00:00:04Z","stream":"b","msg":"no status"}"#,
+        ],
+    );
+    for (filter, expected) in [
+        ("status!=200", 3), // includes the row without a status
+        ("status!=200 status>0", 2),
+        ("NOT status>=404", 2),
+        ("msg!~timeout", 3),
+        (r#"msg!=~"\d$""#, 3),
+        (r#"msg!="no status""#, 3),
+        ("stream!=a", 2),
+        ("severity!=warning", 3),
+        ("ts!=2026-01-01T00:00:01Z", 3),
+        ("ip not in 10.0.0.0/8", 3),
+        ("ip NOT IN 10.0.0.0/8 status>0", 2),
+        ("msg not contains o", 1),
+        ("msg not contains timeout stream=a", 1),
+        ("NOT NOT status=200", 1),
+        ("status=200 OR status=500", 2),
+        ("stream=a status=200 or stream=b status=500", 2),
+        ("stream=b (status=200 OR status=500)", 1),
+        ("NOT (status=200 OR status=500)", 2),
+        ("(stream=a AND NOT (status=200))", 1),
+        ("status=200 OR *", 4),
+        (r#"msg~"or" "#, 1),
+        (r#"msg~"NOT""#, 1),
+        ("uri=~^/(a)$", 1),
+        ("(uri=~^/(a)$)", 1),
+        ("uri=/(b)", 1),
+        ("(uri=/(b) OR status=500)", 2),
+    ] {
+        assert_eq!(db.count(filter), expected, "{filter}");
+    }
 }
 
 #[test]
