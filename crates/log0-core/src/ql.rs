@@ -7,7 +7,7 @@ use std::net::Ipv4Addr;
 
 use memchr::memmem;
 use regex::bytes::Regex as BytesRegex;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::query::{Database, QueryOptions, QueryStats, RowOrder};
 use crate::segment::{DecodedBlock, SegmentError};
@@ -16,7 +16,7 @@ use crate::types::{
     CellValue, ColumnType, parse_canonical_ip, severity_query_code, severity_to_u8,
 };
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum CmpOp {
     Eq,
     Gt,
@@ -25,7 +25,7 @@ pub enum CmpOp {
     Lte,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Predicate {
     Eq {
         field: String,
@@ -58,9 +58,13 @@ pub enum Predicate {
         field: String,
         pattern: String,
     },
+    /// Exact complement: rows without the field are rows that do not match, so they are kept.
+    Not(Box<Predicate>),
+    And(Vec<Predicate>),
+    Or(Vec<Predicate>),
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum OutputStage {
     Count,
     TopK { k: usize, field: String },
@@ -68,13 +72,14 @@ pub enum OutputStage {
     Rows { limit: usize },
 }
 
-#[derive(Clone, Debug, PartialEq)]
+/// `filters` are implicitly ANDed.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct QueryPlan {
     pub filters: Vec<Predicate>,
     pub stage: OutputStage,
 }
 
-#[derive(Clone, Debug, Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum QueryOutput {
     Count {
@@ -92,12 +97,37 @@ pub enum QueryOutput {
     },
 }
 
+#[derive(Clone, Debug, PartialEq)]
+enum Token {
+    Open,
+    Close,
+    /// Text outside parentheses. Quoted parts keep their quotes, so `"or"` is not a keyword.
+    Word(String),
+}
+
+impl Token {
+    fn is_keyword(&self, kw: &str) -> bool {
+        matches!(self, Token::Word(w) if w.eq_ignore_ascii_case(kw))
+    }
+}
+
 /// Tokenizes a filter expression respecting double-quoted strings. Inside quotes only `\"` and
 /// `\\` are escapes: any other backslash is literal, so regexes like `"\d+\.php"` work as typed.
-fn tokenize_filter(input: &str) -> Result<Vec<String>, SegmentError> {
+///
+/// A parenthesis groups terms only where a term starts. Within a word it is plain text, so
+/// `uri=~^/(a)$` needs no quotes.
+fn tokenize_filter(input: &str) -> Result<Vec<Token>, SegmentError> {
+    fn end_word(cur: &mut String, tokens: &mut Vec<Token>) {
+        if !cur.is_empty() {
+            tokens.push(Token::Word(std::mem::take(cur)));
+        }
+    }
+
     let mut tokens = Vec::new();
     let mut cur = String::new();
     let mut in_quotes = false;
+    // Open groups, and parentheses opened inside the current word.
+    let (mut groups, mut word_parens) = (0usize, 0usize);
     let mut chars = input.chars().peekable();
 
     while let Some(ch) = chars.next() {
@@ -107,21 +137,35 @@ fn tokenize_filter(input: &str) -> Result<Vec<String>, SegmentError> {
                     Some('"' | '\\') => cur.extend(chars.next()),
                     _ => cur.push('\\'),
                 }
-            } else if ch == '"' {
-                cur.push('"');
-                in_quotes = false;
             } else {
                 cur.push(ch);
+                in_quotes = ch != '"';
             }
-        } else if ch == '"' {
-            cur.push('"');
-            in_quotes = true;
-        } else if ch.is_whitespace() {
-            if !cur.is_empty() {
-                tokens.push(std::mem::take(&mut cur));
+            continue;
+        }
+        match ch {
+            '(' if cur.is_empty() => {
+                groups += 1;
+                tokens.push(Token::Open);
             }
-        } else {
-            cur.push(ch);
+            ')' if word_parens == 0 && groups > 0 => {
+                end_word(&mut cur, &mut tokens);
+                groups -= 1;
+                tokens.push(Token::Close);
+            }
+            c if c.is_whitespace() => {
+                end_word(&mut cur, &mut tokens);
+                word_parens = 0;
+            }
+            _ => {
+                match ch {
+                    '(' => word_parens += 1,
+                    ')' => word_parens = word_parens.saturating_sub(1),
+                    '"' => in_quotes = true,
+                    _ => {}
+                }
+                cur.push(ch);
+            }
         }
     }
     if in_quotes {
@@ -129,10 +173,141 @@ fn tokenize_filter(input: &str) -> Result<Vec<String>, SegmentError> {
             "unterminated quoted string in query".into(),
         ));
     }
-    if !cur.is_empty() {
-        tokens.push(cur);
-    }
+    end_word(&mut cur, &mut tokens);
     Ok(tokens)
+}
+
+/// Recursive-descent parser for filter expressions, loosest binding first:
+///   `or := and ("OR" and)*`, `and := unary (["AND"] unary)*`,
+///   `unary := "NOT" unary | "(" or ")" | term`
+struct FilterParser<'t> {
+    tokens: &'t [Token],
+    pos: usize,
+    depth: usize,
+}
+
+impl FilterParser<'_> {
+    /// Bounds recursion on hostile input such as a million opening parentheses.
+    const MAX_DEPTH: usize = 64;
+
+    fn keyword(&mut self, kw: &str) -> bool {
+        let found = self.tokens.get(self.pos).is_some_and(|t| t.is_keyword(kw));
+        self.pos += usize::from(found);
+        found
+    }
+
+    fn or(&mut self) -> Result<Predicate, SegmentError> {
+        let mut any = vec![self.and()?];
+        while self.keyword("OR") {
+            any.push(self.and()?);
+        }
+        Ok(match any.len() {
+            1 => any.swap_remove(0),
+            _ => Predicate::Or(any),
+        })
+    }
+
+    fn and(&mut self) -> Result<Predicate, SegmentError> {
+        let mut all = Vec::new();
+        loop {
+            let dangling = self.keyword("AND");
+            match self.tokens.get(self.pos) {
+                Some(t) if *t != Token::Close && !t.is_keyword("OR") => all.push(self.unary()?),
+                _ if dangling => {
+                    return Err(SegmentError::Invalid("expected a term after AND".into()));
+                }
+                _ => break,
+            }
+        }
+        match all.len() {
+            0 => Err(SegmentError::Invalid("expected a filter term".into())),
+            1 => Ok(all.swap_remove(0)),
+            _ => Ok(Predicate::And(all)),
+        }
+    }
+
+    fn unary(&mut self) -> Result<Predicate, SegmentError> {
+        self.depth += 1;
+        if self.depth > Self::MAX_DEPTH {
+            return Err(SegmentError::Invalid(
+                "filter expression is nested too deeply".into(),
+            ));
+        }
+        let pred = if self.keyword("NOT") {
+            Predicate::Not(Box::new(self.unary()?))
+        } else if self.tokens.get(self.pos) == Some(&Token::Open) {
+            self.pos += 1;
+            let inner = self.or()?;
+            if self.tokens.get(self.pos) != Some(&Token::Close) {
+                return Err(SegmentError::Invalid("missing ) in filter".into()));
+            }
+            self.pos += 1;
+            inner
+        } else {
+            self.term()?
+        };
+        self.depth -= 1;
+        Ok(pred)
+    }
+
+    /// `<field><op><value>`, `<field> [NOT] in <cidr>`, or `<field> [NOT] contains <text>`.
+    fn term(&mut self) -> Result<Predicate, SegmentError> {
+        let Some(Token::Word(word)) = self.tokens.get(self.pos) else {
+            return Err(SegmentError::Invalid("expected a filter term".into()));
+        };
+        let after_not = |i: usize| self.tokens.get(i).is_some_and(|t| t.is_keyword("NOT"));
+        let negated = after_not(self.pos + 1);
+        let op_at = self.pos + 1 + usize::from(negated);
+        if let (Some(op), Some(Token::Word(value))) =
+            (self.tokens.get(op_at), self.tokens.get(op_at + 1))
+        {
+            let field = word.clone();
+            let pred = if op.is_keyword("in") {
+                Some(Predicate::Cidr {
+                    field,
+                    cidr: unquote(value),
+                })
+            } else if op.is_keyword("contains") {
+                Some(Predicate::Contains {
+                    field,
+                    substring: unquote(value),
+                })
+            } else {
+                None
+            };
+            if let Some(pred) = pred {
+                self.pos = op_at + 2;
+                return Ok(if negated {
+                    Predicate::Not(Box::new(pred))
+                } else {
+                    pred
+                });
+            }
+        }
+        self.pos += 1;
+        // `*` matches every row, as it does on its own.
+        if word == "*" {
+            return Ok(Predicate::And(Vec::new()));
+        }
+        parse_filter_token(word)
+    }
+}
+
+fn parse_filters(input: &str) -> Result<Vec<Predicate>, SegmentError> {
+    let tokens = tokenize_filter(input)?;
+    let mut parser = FilterParser {
+        tokens: &tokens,
+        pos: 0,
+        depth: 0,
+    };
+    let pred = parser.or()?;
+    if parser.pos != tokens.len() {
+        return Err(SegmentError::Invalid("unbalanced ) in filter".into()));
+    }
+    Ok(match pred {
+        Predicate::And(all) => all,
+        single => vec![single],
+    })
 }
 
 fn unquote(s: &str) -> String {
@@ -196,43 +371,16 @@ pub fn split_pipeline(input: &str) -> Result<Vec<String>, SegmentError> {
 }
 
 /// Parses a pipe query string:
-///   `<filters> [| count | topk <N> <field> | histogram <interval> | limit <N>]`
+///   `<filter> [| count | topk <N> <field> | histogram <interval> | limit <N>]`
 pub fn parse_query(input: &str) -> Result<QueryPlan, SegmentError> {
     let parts = split_pipeline(input)?;
 
     let filter_str = parts[0].trim();
-    let mut filters = Vec::new();
-    if !filter_str.is_empty() && filter_str != "*" {
-        let toks = tokenize_filter(filter_str)?;
-        let mut i = 0;
-        while i < toks.len() {
-            let tok = &toks[i];
-            if tok.eq_ignore_ascii_case("AND") {
-                i += 1;
-                continue;
-            }
-            // Support `field in <cidr>` or `field contains <sub`>
-            if i + 2 < toks.len() && toks[i + 1].eq_ignore_ascii_case("in") {
-                filters.push(Predicate::Cidr {
-                    field: tok.clone(),
-                    cidr: unquote(&toks[i + 2]),
-                });
-                i += 3;
-                continue;
-            }
-            if i + 2 < toks.len() && toks[i + 1].eq_ignore_ascii_case("contains") {
-                filters.push(Predicate::Contains {
-                    field: tok.clone(),
-                    substring: unquote(&toks[i + 2]),
-                });
-                i += 3;
-                continue;
-            }
-
-            parse_filter_token(tok, &mut filters)?;
-            i += 1;
-        }
-    }
+    let filters = if filter_str.is_empty() || filter_str == "*" {
+        Vec::new()
+    } else {
+        parse_filters(filter_str)?
+    };
 
     let mut stage = OutputStage::Rows { limit: 20 };
     for raw_stage in parts.iter().skip(1) {
@@ -295,42 +443,42 @@ pub fn parse_query(input: &str) -> Result<QueryPlan, SegmentError> {
 
 /// Parses `<field><op><value>`. The operator is the first one in the token, so operator
 /// characters inside the value are plain text.
-fn parse_filter_token(tok: &str, out: &mut Vec<Predicate>) -> Result<(), SegmentError> {
+fn parse_filter_token(tok: &str) -> Result<Predicate, SegmentError> {
     let bad = || SegmentError::Invalid(format!("cannot parse filter token: {tok}"));
     let op_at = tok
         .find(['=', '<', '>', '~', '!', '"'])
         .filter(|&i| i > 0)
         .ok_or_else(bad)?;
     let (field, rest) = tok.split_at(op_at);
-    const OPS: [&str; 9] = ["=~", ">=", "<=", "!=", "!~", ">", "<", "~", "="];
+    // Longest first: `!=~` negates a regex, `!~` a substring, `!=` an equality.
+    const OPS: [&str; 10] = ["!=~", "=~", ">=", "<=", "!=", "!~", ">", "<", "~", "="];
     let op = OPS
         .into_iter()
         .find(|op| rest.starts_with(op))
         .ok_or_else(bad)?;
     let value = unquote(&rest[op.len()..]);
     let field = field.to_string();
-    match op {
-        "=~" => out.push(Predicate::Regex {
+    let positive = match op {
+        "=~" | "!=~" => Predicate::Regex {
             field,
             pattern: value,
-        }),
-        "~" => out.push(Predicate::Contains {
+        },
+        "~" | "!~" => Predicate::Contains {
             field,
             substring: value,
-        }),
-        "=" if field == "ts" => out.push(cmp_pred(field, CmpOp::Eq, &value)?),
-        "=" => out.push(Predicate::Eq { field, value }),
-        ">=" => out.push(cmp_pred(field, CmpOp::Gte, &value)?),
-        "<=" => out.push(cmp_pred(field, CmpOp::Lte, &value)?),
-        ">" => out.push(cmp_pred(field, CmpOp::Gt, &value)?),
-        "<" => out.push(cmp_pred(field, CmpOp::Lt, &value)?),
-        _ => {
-            return Err(SegmentError::Invalid(format!(
-                "negation is not supported: {tok}"
-            )));
-        }
-    }
-    Ok(())
+        },
+        "=" | "!=" if field == "ts" => cmp_pred(field, CmpOp::Eq, &value)?,
+        "=" | "!=" => Predicate::Eq { field, value },
+        ">=" => cmp_pred(field, CmpOp::Gte, &value)?,
+        "<=" => cmp_pred(field, CmpOp::Lte, &value)?,
+        ">" => cmp_pred(field, CmpOp::Gt, &value)?,
+        _ => cmp_pred(field, CmpOp::Lt, &value)?,
+    };
+    Ok(if op.starts_with('!') {
+        Predicate::Not(Box::new(positive))
+    } else {
+        positive
+    })
 }
 
 fn cmp_pred(field: String, op: CmpOp, val: &str) -> Result<Predicate, SegmentError> {
@@ -430,6 +578,9 @@ enum Compiled<'p> {
     Severity(Option<u8>),
     Regex(&'p str, BytesRegex),
     Cidr(&'p str, u32, u32),
+    Not(Box<Compiled<'p>>),
+    And(Vec<Compiled<'p>>),
+    Or(Vec<Compiled<'p>>),
 }
 
 impl<'p> Compiled<'p> {
@@ -447,12 +598,22 @@ impl<'p> Compiled<'p> {
                 let (net, mask) = parse_ipv4_cidr(cidr)?;
                 Compiled::Cidr(field, net, mask)
             }
+            Predicate::Not(inner) => Compiled::Not(Box::new(Compiled::new(inner)?)),
+            Predicate::And(all) => Compiled::And(Self::all(all)?),
+            Predicate::Or(any) => Compiled::Or(Self::all(any)?),
             other => Compiled::Plain(other),
         })
     }
 
+    fn all(preds: &'p [Predicate]) -> Result<Vec<Self>, SegmentError> {
+        preds.iter().map(Self::new).collect()
+    }
+
     fn matches(&self, view: &BlockView<'_>, r: usize) -> bool {
         match self {
+            Compiled::Not(inner) => !inner.matches(view, r),
+            Compiled::And(all) => all.iter().all(|p| p.matches(view, r)),
+            Compiled::Or(any) => any.iter().any(|p| p.matches(view, r)),
             Compiled::Severity(code) => {
                 code.is_some_and(|c| severity_to_u8(view.blk.severities[r]) == c)
             }
@@ -487,7 +648,11 @@ impl<'p> Compiled<'p> {
                     .text(field, r)
                     .is_some_and(|s| memmem::find(s.as_bytes(), substring.as_bytes()).is_some()),
                 // Always compiled by `new`.
-                Predicate::Regex { .. } | Predicate::Cidr { .. } => false,
+                Predicate::Regex { .. }
+                | Predicate::Cidr { .. }
+                | Predicate::Not(_)
+                | Predicate::And(_)
+                | Predicate::Or(_) => false,
             },
         }
     }
@@ -750,11 +915,7 @@ impl Database {
         let mut hist_map: BTreeMap<i64, u64> = BTreeMap::new();
         let mut out_rows: Vec<serde_json::Value> = Vec::new();
 
-        let compiled = plan
-            .filters
-            .iter()
-            .map(Compiled::new)
-            .collect::<Result<Vec<_>, _>>()?;
+        let compiled = Compiled::all(&plan.filters)?;
         let row_limit = match plan.stage {
             OutputStage::Rows { limit: 0 } => {
                 return Ok((QueryOutput::Rows { rows: Vec::new() }, stats));
