@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::Value;
 
 use crate::segment::SegmentError;
-use crate::time::parse_rfc3339_ns;
+use crate::time::{epoch_f64_to_ns, epoch_to_ns, parse_clf_ns, parse_rfc3339_ns};
 use crate::types::{CellValue, parse_canonical_ip, severity_to_u8};
 
 pub struct ParsedRow {
@@ -53,8 +53,11 @@ fn scan_simple_str<'a>(s: &'a str, b: &[u8], i: &mut usize) -> Option<&'a str> {
 /// 3. Anything else (plain text / syslog) -> lossless `msg` with optional RFC3339 prefix and inferred severity.
 pub fn parse_log_line_auto(line: &str) -> Result<ParsedRow, SegmentError> {
     let trimmed = line.trim();
-    if trimmed.starts_with('{') {
-        return parse_ndjson_line_fast(trimmed);
+    // A truncated or malformed JSON line is kept as plain text instead of aborting the batch.
+    if trimmed.starts_with('{')
+        && let Ok(row) = parse_ndjson_line_fast(trimmed)
+    {
+        return Ok(row);
     }
     if let Some(row) = try_parse_clf(trimmed) {
         return Ok(row);
@@ -78,6 +81,7 @@ fn try_parse_clf(line: &str) -> Option<ParsedRow> {
 
     let lb = rest.find('[')?;
     let rb = rest[lb + 1..].find(']')? + lb + 1;
+    let ts_ns = parse_clf_ns(&rest[lb + 1..rb]).unwrap_or_else(now_ns);
     let after_ts = rest[rb + 1..].trim_start();
     let after_q1 = after_ts.strip_prefix('"')?;
     let q2 = after_q1.find('"')?;
@@ -110,7 +114,7 @@ fn try_parse_clf(line: &str) -> Option<ParsedRow> {
     ];
 
     Some(ParsedRow {
-        ts_ns: now_ns(),
+        ts_ns,
         stream: "access/clf".to_string(),
         severity,
         fields,
@@ -145,6 +149,59 @@ fn parse_plain_text(line: &str) -> ParsedRow {
     }
 }
 
+/// Reads a timestamp cell: RFC3339 text, or a numeric epoch in s/ms/us/ns.
+pub fn cell_to_ts_ns(cell: &CellValue) -> Option<i64> {
+    match cell {
+        CellValue::Str(s) => {
+            parse_rfc3339_ns(s).or_else(|| s.trim().parse::<i64>().ok().map(epoch_to_ns))
+        }
+        CellValue::Int64(n) => Some(epoch_to_ns(*n)),
+        CellValue::Float64(f) => epoch_f64_to_ns(*f),
+        _ => None,
+    }
+}
+
+/// 1980-01-01T00:00:00Z.
+const MIN_ALIAS_TS_NS: i64 = 315_532_800_000_000_000;
+
+/// Fills the envelope from the field names used by common shippers when the canonical `ts` or
+/// `severity` keys are absent. Rows without any usable timestamp get the ingestion time.
+fn finish_row(
+    ts_ns: Option<i64>,
+    stream: String,
+    severity: Option<u8>,
+    mut fields: Vec<(String, CellValue)>,
+) -> ParsedRow {
+    let ts_ns = ts_ns.unwrap_or_else(|| {
+        for alias in ["@timestamp", "_timestamp", "timestamp", "time"] {
+            if let Some(i) = fields.iter().position(|(k, _)| k == alias)
+                && let Some(ns) = cell_to_ts_ns(&fields[i].1)
+                // A small number under a generic key is a duration, not an epoch.
+                && ns >= MIN_ALIAS_TS_NS
+            {
+                fields.remove(i);
+                return ns;
+            }
+        }
+        now_ns()
+    });
+    let severity = severity.unwrap_or_else(|| {
+        fields
+            .iter()
+            .find_map(|(k, v)| match v {
+                CellValue::Str(s) if k == "level" => Some(severity_to_u8(s)),
+                _ => None,
+            })
+            .unwrap_or(0)
+    });
+    ParsedRow {
+        ts_ns,
+        stream,
+        severity,
+        fields,
+    }
+}
+
 /// Fast zero-`BTreeMap` parser for flat NDJSON log lines (handles >99.5% of log rows
 /// directly on `&[u8]` slices). Falls back cleanly to `serde_json::from_str` on escaped
 /// strings (e.g. multi-line stack traces with `\n`) or nested JSON objects/arrays.
@@ -165,18 +222,13 @@ fn try_parse_flat(s: &str) -> Option<ParsedRow> {
     i += 1;
     skip_ws(b, &mut i);
 
-    let mut ts_ns: i64 = 0;
+    let mut ts_ns: Option<i64> = None;
     let mut stream = String::new();
-    let mut severity: u8 = 0;
+    let mut severity: Option<u8> = None;
     let mut fields: Vec<(String, CellValue)> = Vec::with_capacity(16);
 
     if i < b.len() && b[i] == b'}' {
-        return Some(ParsedRow {
-            ts_ns,
-            stream,
-            severity,
-            fields,
-        });
+        return Some(finish_row(ts_ns, stream, severity, fields));
     }
 
     loop {
@@ -197,9 +249,9 @@ fn try_parse_flat(s: &str) -> Option<ParsedRow> {
             b'"' => {
                 let val_str = scan_simple_str(s, b, &mut i)?;
                 match key {
-                    "ts" => ts_ns = parse_rfc3339_ns(val_str).unwrap_or(0),
-                    "stream" => stream.push_str(val_str),
-                    "severity" => severity = severity_to_u8(val_str),
+                    "ts" => ts_ns = cell_to_ts_ns(&CellValue::Str(val_str.to_string())),
+                    "stream" => stream = val_str.to_string(),
+                    "severity" => severity = Some(severity_to_u8(val_str)),
                     _ => fields.push((key.to_string(), CellValue::Str(val_str.to_string()))),
                 }
             }
@@ -246,15 +298,17 @@ fn try_parse_flat(s: &str) -> Option<ParsedRow> {
                 let num_str = &s[start..i];
                 if is_float {
                     let f: f64 = num_str.parse().ok()?;
-                    fields.push((key.to_string(), CellValue::Float64(f)));
+                    if key == "ts" {
+                        ts_ns = epoch_f64_to_ns(f);
+                    } else {
+                        fields.push((key.to_string(), CellValue::Float64(f)));
+                    }
                 } else if let Ok(v) = num_str.parse::<i64>() {
                     if key == "ts" {
-                        ts_ns = v;
+                        ts_ns = Some(epoch_to_ns(v));
                     } else {
                         fields.push((key.to_string(), CellValue::Int64(v)));
                     }
-                } else if let Ok(u) = num_str.parse::<u64>() {
-                    fields.push((key.to_string(), CellValue::Int64(u as i64)));
                 } else {
                     return None;
                 }
@@ -275,12 +329,7 @@ fn try_parse_flat(s: &str) -> Option<ParsedRow> {
             i += 1;
             skip_ws(b, &mut i);
             if i == b.len() {
-                return Some(ParsedRow {
-                    ts_ns,
-                    stream,
-                    severity,
-                    fields,
-                });
+                return Some(finish_row(ts_ns, stream, severity, fields));
             }
             return None;
         }
@@ -295,20 +344,14 @@ fn parse_fallback_serde(trimmed: &str) -> Result<ParsedRow, SegmentError> {
         _ => return Err(SegmentError::Invalid("NDJSON row is not an object".into())),
     };
 
-    let mut ts_ns: i64 = 0;
+    let mut ts_ns: Option<i64> = None;
     let mut stream = String::new();
-    let mut severity: u8 = 0;
+    let mut severity: Option<u8> = None;
     let mut fields = Vec::with_capacity(obj.len());
 
     for (k, v) in obj {
         match k.as_str() {
-            "ts" => {
-                if let Some(s) = v.as_str() {
-                    ts_ns = parse_rfc3339_ns(s).unwrap_or(0);
-                } else if let Some(n) = v.as_i64() {
-                    ts_ns = n;
-                }
-            }
+            "ts" => ts_ns = cell_to_ts_ns(&CellValue::from_json(v)),
             "stream" => {
                 if let Some(s) = v.as_str() {
                     stream = s.to_string();
@@ -316,36 +359,12 @@ fn parse_fallback_serde(trimmed: &str) -> Result<ParsedRow, SegmentError> {
             }
             "severity" => {
                 if let Some(s) = v.as_str() {
-                    severity = severity_to_u8(s);
+                    severity = Some(severity_to_u8(s));
                 }
             }
-            _ => {
-                let cell = match v {
-                    Value::Null => CellValue::Null,
-                    Value::Bool(b) => CellValue::Bool(b),
-                    Value::Number(num) => {
-                        if let Some(i) = num.as_i64() {
-                            CellValue::Int64(i)
-                        } else if let Some(u) = num.as_u64() {
-                            CellValue::Int64(u as i64)
-                        } else if let Some(f) = num.as_f64() {
-                            CellValue::Float64(f)
-                        } else {
-                            CellValue::Str(num.to_string())
-                        }
-                    }
-                    Value::String(s) => CellValue::Str(s),
-                    other => CellValue::Str(other.to_string()),
-                };
-                fields.push((k, cell));
-            }
+            _ => fields.push((k, CellValue::from_json(v))),
         }
     }
 
-    Ok(ParsedRow {
-        ts_ns,
-        stream,
-        severity,
-        fields,
-    })
+    Ok(finish_row(ts_ns, stream, severity, fields))
 }

@@ -7,7 +7,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use log0_core::time::format_rfc3339_ns;
-use log0_core::{Database, QueryOptions, QueryOutput};
+use log0_core::{Database, OutputStage, QueryOptions, QueryOutput, parse_query};
 use serde::Serialize;
 use serde_json::{Map, Value};
 
@@ -181,8 +181,9 @@ pub fn export_to_openobserve(
     };
 
     if let Some(filter) = query_filter {
-        let q = format!("{filter} | limit 10000000");
-        let (out, _stats) = db.execute_query(&q, QueryOptions::default())?;
+        let mut plan = parse_query(filter)?;
+        plan.stage = OutputStage::Rows { limit: usize::MAX };
+        let (out, _stats) = db.execute_plan(&plan, QueryOptions::default())?;
         if let QueryOutput::Rows { rows } = out {
             for mut row in rows {
                 if let Value::Object(ref mut obj) = row
@@ -218,10 +219,7 @@ pub fn export_to_openobserve(
                     );
                     for (col_name, vals) in &blk.columns {
                         if !matches!(vals[i], log0_core::CellValue::Null) {
-                            obj.insert(
-                                col_name.clone(),
-                                Value::String(vals[i].to_lossless_string()),
-                            );
+                            obj.insert(col_name.clone(), vals[i].to_json());
                         }
                     }
                     serde_json::to_writer(&mut batch_buf, &Value::Object(obj))?;

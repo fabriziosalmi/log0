@@ -20,16 +20,27 @@ use crate::encoding::{
 use crate::segment::{ChunkRef, SegmentError, SegmentReader};
 use crate::skip_index::{ZoneMap, hash_bytes_64};
 use crate::template::{
-    RAW_FALLBACK_TID, TemplateMatch, classify_template_regex, classify_template_substring,
-    decode_template_ids, decode_template_params, reconstruct_template,
+    RAW_FALLBACK_TID, RegexShape, TemplateMatch, classify_template_regex,
+    classify_template_substring, decode_template_ids, decode_template_params, reconstruct_template,
 };
-use crate::types::{ColumnType, severity_to_u8};
+use crate::types::{ColumnType, severity_query_code};
 
 #[derive(Copy, Clone, Debug)]
 pub struct QueryOptions {
     pub enable_zone_maps: bool,
     pub enable_bloom_filters: bool,
     pub enable_template_pruning: bool,
+    pub row_order: RowOrder,
+}
+
+/// Which rows a `limit` keeps, and in which order they are returned.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub enum RowOrder {
+    /// First matches in physical order (segment, stream, time): cheapest, stops early.
+    #[default]
+    Storage,
+    NewestFirst,
+    OldestFirst,
 }
 
 impl Default for QueryOptions {
@@ -38,6 +49,7 @@ impl Default for QueryOptions {
             enable_zone_maps: true,
             enable_bloom_filters: true,
             enable_template_pruning: true,
+            row_order: RowOrder::Storage,
         }
     }
 }
@@ -69,6 +81,16 @@ impl AtomicStats {
     }
 }
 
+/// Truncates a list sorted by descending count to `k` entries plus any tied with the last one,
+/// so that the final tie-break by key is deterministic.
+fn truncate_keeping_ties<T>(entries: &mut Vec<(T, u64)>, k: usize) {
+    if let Some(last) = k.checked_sub(1).and_then(|i| entries.get(i)) {
+        let cutoff = last.1;
+        let keep = entries.partition_point(|e| e.1 >= cutoff);
+        entries.truncate(keep);
+    }
+}
+
 pub struct Database {
     pub segments: Vec<SegmentReader>,
 }
@@ -93,6 +115,16 @@ impl Database {
             dirs.par_iter().map(|d| SegmentReader::open(d)).collect();
         Ok(Self {
             segments: segments?,
+        })
+    }
+
+    /// True if `field` has one of `types` in every segment that contains it. The typed kernels
+    /// below decode a fixed physical layout, but types are inferred per segment.
+    pub(crate) fn column_is(&self, field: &str, types: &[ColumnType]) -> bool {
+        self.segments.iter().all(|seg| {
+            seg.col_index
+                .get(field)
+                .is_none_or(|&i| types.contains(&seg.manifest.columns[i].col_type))
         })
     }
 
@@ -145,6 +177,13 @@ impl Database {
                         let cnt = match col_type {
                             ColumnType::UuidOrStr => {
                                 count_uuid_or_str_eq(&raw, blk.row_count, needle)?
+                            }
+                            ColumnType::DictString => {
+                                crate::encoding::decode_dict_str_col(&raw, blk.row_count)?
+                                    .iter()
+                                    .flatten()
+                                    .filter(|v| v.as_str() == needle)
+                                    .count() as u64
                             }
                             _ => {
                                 let vals =
@@ -236,26 +275,7 @@ impl Database {
         end_ns: i64,
         opts: QueryOptions,
     ) -> Result<(u64, QueryStats), SegmentError> {
-        let (ip_s, pref_s) = cidr
-            .split_once('/')
-            .ok_or_else(|| SegmentError::Invalid("invalid CIDR".into()))?;
-        let base_ip: Ipv4Addr = ip_s
-            .parse()
-            .map_err(|_| SegmentError::Invalid("invalid CIDR IP".into()))?;
-        let prefix: u32 = pref_s
-            .parse()
-            .map_err(|_| SegmentError::Invalid("invalid CIDR prefix".into()))?;
-        if prefix > 32 {
-            return Err(SegmentError::Invalid(format!(
-                "invalid IPv4 CIDR prefix /{prefix} (must be 0..=32)"
-            )));
-        }
-        let mask = if prefix == 0 {
-            0
-        } else {
-            !0u32 << (32 - prefix)
-        };
-        let net = u32::from(base_ip) & mask;
+        let (net, mask) = crate::ql::parse_ipv4_cidr(cidr)?;
         let net_end = net | !mask;
         let stats = AtomicStats::default();
 
@@ -480,7 +500,11 @@ impl Database {
     ) -> Result<(u64, QueryStats), SegmentError> {
         let re = BytesRegex::new(pattern)
             .map_err(|e| SegmentError::Invalid(format!("invalid regex: {e}")))?;
-        let prefix_bytes = literal_prefix.map(str::as_bytes);
+        let mut shape = RegexShape::analyze(pattern);
+        if let Some(pfx) = literal_prefix {
+            shape.literal_prefix = Some(pfx.as_bytes().to_vec());
+        }
+        let prefix_bytes = shape.literal_prefix.as_deref();
         let stats = AtomicStats::default();
 
         let total: u64 = self
@@ -498,9 +522,7 @@ impl Database {
                             .templates
                             .iter()
                             .enumerate()
-                            .map(|(tid, e)| {
-                                classify_template_regex(e, tid as u16, pattern, &re, literal_prefix)
-                            })
+                            .map(|(tid, e)| classify_template_regex(e, tid as u16, &re, &shape))
                             .collect()
                     } else {
                         vec![TemplateMatch::CandidateNeedsParams; seg.manifest.templates.len()]
@@ -538,7 +560,10 @@ impl Database {
                             for (i, &tid) in tids.iter().enumerate() {
                                 if tpl_state[tid as usize] == TemplateMatch::CandidateNeedsParams {
                                     let full = if tid == RAW_FALLBACK_TID {
-                                        params[i].first().cloned().unwrap_or_default()
+                                        let Some(raw) = params[i].first() else {
+                                            continue; // null
+                                        };
+                                        raw.clone()
                                     } else {
                                         let refs: Vec<&str> =
                                             params[i].iter().map(String::as_str).collect();
@@ -746,11 +771,11 @@ impl Database {
         // Only materialize String for the top candidates!
         let mut v4_top: Vec<(u32, u64)> = merged_v4.into_iter().collect();
         v4_top.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
-        v4_top.truncate(k.saturating_mul(2));
+        truncate_keeping_ties(&mut v4_top, k);
 
         let mut v6_top: Vec<(u128, u64)> = merged_v6.into_iter().collect();
         v6_top.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
-        v6_top.truncate(k.saturating_mul(2));
+        truncate_keeping_ties(&mut v6_top, k);
 
         let mut combined: Vec<(String, u64)> = Vec::with_capacity(v4_top.len() + v6_top.len());
         for (ip, cnt) in v4_top {
@@ -773,7 +798,9 @@ impl Database {
         bucket_secs: i64,
         opts: QueryOptions,
     ) -> Result<(u64, BTreeMap<i64, u64>, QueryStats), SegmentError> {
-        let target_sev = severity_to_u8(severity);
+        let Some(target_sev) = severity_query_code(severity) else {
+            return Ok((0, BTreeMap::new(), QueryStats::default()));
+        };
         let bucket_ns = bucket_secs
             .checked_mul(1_000_000_000)
             .ok_or_else(|| SegmentError::Invalid("histogram bucket_secs overflow".into()))?;

@@ -5,7 +5,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
-use log0_core::QueryOutput;
+use log0_core::{OutputStage, QueryOutput, parse_query, split_pipeline};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -41,26 +41,20 @@ pub fn normalize_peer_addr(raw: &str) -> Result<String, String> {
 /// so heavy hitters that rank just outside local top-K are still merged accurately.
 /// Returns `(fanout_query, final_topk_limit, final_rows_limit)`.
 pub fn prepare_fanout_query(q: &str) -> (String, Option<usize>, Option<usize>) {
-    if let Some(pipe_idx) = q.rfind('|') {
-        let prefix = &q[..pipe_idx];
-        let stage = q[pipe_idx + 1..].trim();
-        let parts: Vec<&str> = stage.split_whitespace().collect();
-        if parts.len() == 3
-            && parts[0].eq_ignore_ascii_case("topk")
-            && let Ok(k) = parts[1].parse::<usize>()
-        {
-            let oversample = k.saturating_mul(8).max(256);
-            let rewritten = format!("{prefix}| topk {oversample} {}", parts[2]);
-            return (rewritten, Some(k), None);
+    // An invalid query is forwarded as is: local execution reports the error.
+    let (Ok(plan), Ok(parts)) = (parse_query(q), split_pipeline(q)) else {
+        return (q.to_string(), None, None);
+    };
+    match plan.stage {
+        OutputStage::TopK { k, field } => {
+            // 100_000 is the parser's own ceiling for topk.
+            let oversample = k.saturating_mul(8).clamp(256, 100_000);
+            let rewritten = format!("{}| topk {oversample} {field}", parts[0]);
+            (rewritten, Some(k), None)
         }
-        if parts.len() == 2
-            && parts[0].eq_ignore_ascii_case("limit")
-            && let Ok(limit) = parts[1].parse::<usize>()
-        {
-            return (q.to_string(), None, Some(limit));
-        }
+        OutputStage::Rows { limit } => (q.to_string(), None, Some(limit)),
+        _ => (q.to_string(), None, None),
     }
-    (q.to_string(), None, None)
 }
 
 fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, String> {
@@ -264,5 +258,25 @@ pub fn merge_query_outputs(
             }
             Ok(QueryOutput::Rows { rows })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fanout_query_rewrite() {
+        // The implicit default limit also applies to the merged result.
+        assert_eq!(prepare_fanout_query("status>=500").2, Some(20));
+        assert_eq!(prepare_fanout_query("* | limit 7").2, Some(7));
+
+        let (q, k, _) = prepare_fanout_query("* | topk 5 uri");
+        assert_eq!((q.as_str(), k), ("* | topk 256 uri", Some(5)));
+        let (q, k, _) = prepare_fanout_query("* | topk 50000 uri");
+        assert_eq!((q.as_str(), k), ("* | topk 100000 uri", Some(50_000)));
+
+        let quoted = r#"msg~"x | topk 5 uri""#;
+        assert_eq!(prepare_fanout_query(quoted).0, quoted);
     }
 }

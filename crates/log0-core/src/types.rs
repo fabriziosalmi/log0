@@ -50,6 +50,39 @@ impl CellValue {
             CellValue::Str(s) => s.clone(),
         }
     }
+
+    pub fn to_json(&self) -> serde_json::Value {
+        match self {
+            CellValue::Null => serde_json::Value::Null,
+            CellValue::Int64(v) => serde_json::Value::from(*v),
+            CellValue::Float64(v) => serde_json::Value::from(*v),
+            CellValue::Bool(v) => serde_json::Value::from(*v),
+            CellValue::Str(s) => serde_json::Value::from(s.as_str()),
+        }
+    }
+
+    /// Converts a JSON value into a cell. Integers beyond `i64::MAX` are kept as exact decimal
+    /// strings, and nested objects/arrays as compact JSON text.
+    pub fn from_json(v: serde_json::Value) -> Self {
+        use serde_json::Value;
+        match v {
+            Value::Null => CellValue::Null,
+            Value::Bool(b) => CellValue::Bool(b),
+            Value::Number(n) => {
+                if let Some(i) = n.as_i64() {
+                    CellValue::Int64(i)
+                } else if n.is_u64() {
+                    CellValue::Str(n.to_string())
+                } else if let Some(f) = n.as_f64() {
+                    CellValue::Float64(f)
+                } else {
+                    CellValue::Str(n.to_string())
+                }
+            }
+            Value::String(s) => CellValue::Str(s),
+            other => CellValue::Str(other.to_string()),
+        }
+    }
 }
 
 /// Fast canonical lowercase UUIDv4/standard-hyphenated parser (36 ASCII bytes -> 16 raw bytes).
@@ -111,16 +144,39 @@ pub fn parse_canonical_ip(s: &str) -> Option<IpAddr> {
     None
 }
 
-/// Severity encoding for fixed envelope (`u8`).
+/// Severity encoding for fixed envelope (`u8`). Case-insensitive; unrecognized names map to 0.
 pub fn severity_to_u8(s: &str) -> u8 {
-    match s {
-        "trace" => 1,
-        "debug" => 2,
-        "info" => 3,
-        "warn" | "warning" => 4,
-        "error" => 5,
-        "fatal" | "critical" => 6,
-        _ => 0,
+    const NAMES: [(&str, u8); 16] = [
+        ("info", 3),
+        ("error", 5),
+        ("warn", 4),
+        ("debug", 2),
+        ("trace", 1),
+        ("fatal", 6),
+        ("warning", 4),
+        ("critical", 6),
+        ("err", 5),
+        ("crit", 6),
+        ("notice", 3),
+        ("information", 3),
+        ("informational", 3),
+        ("alert", 6),
+        ("emerg", 6),
+        ("panic", 6),
+    ];
+    NAMES
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(s))
+        .map_or(0, |&(_, code)| code)
+}
+
+/// Resolves a severity name used in a query. Returns `None` when the name can never match,
+/// so a typo is not confused with rows whose severity is `unknown`.
+pub fn severity_query_code(s: &str) -> Option<u8> {
+    match severity_to_u8(s) {
+        0 if s.eq_ignore_ascii_case("unknown") => Some(0),
+        0 => None,
+        code => Some(code),
     }
 }
 

@@ -251,52 +251,169 @@ pub fn classify_template_substring(entry: &TemplateEntry, tid: u16, needle: &str
     if entry.param_count == 0 {
         return TemplateMatch::DefiniteNoMatch;
     }
-    // 3. Could `needle` appear strictly inside a parameter?
-    let needle_alpha = longest_alpha_run(needle);
-    let can_be_inside_param = (entry.max_param_len as usize) >= needle.len()
-        && (entry.max_param_alpha_run as usize) >= needle_alpha;
-    if can_be_inside_param {
-        return TemplateMatch::CandidateNeedsParams;
+    // 3. Search for any way to lay `needle` over `lit0 {} lit1 {} ... litN`, where each `{}` may be
+    //    any string satisfying the observed parameter bounds.
+    if needle_can_span_params(entry, needle.as_bytes()) {
+        TemplateMatch::CandidateNeedsParams
+    } else {
+        TemplateMatch::DefiniteNoMatch
     }
-    // 4. Could `needle` span across a `{}` boundary (i.e. suffix of static_left + param + prefix of static_right)?
-    // Check if any non-empty prefix of `needle` matches the end of a static part before `{}`
-    // OR any non-empty suffix of `needle` matches the start of a static part after `{}`
-    // (when the static part has non-space overlap with needle).
-    let parts: Vec<&str> = entry.pattern.split("{}").collect();
-    for w in parts.windows(2) {
-        let left = w[0];
-        let right = w[1];
-        // Check if needle starts with a suffix of `left` (or `left` ends with a prefix of `needle`)
-        for split in 1..needle.len() {
-            if !needle.is_char_boundary(split) {
-                continue;
+}
+
+/// Longest prefix of `s` that could be a substring of some parameter of `entry`.
+fn param_span(entry: &TemplateEntry, s: &[u8]) -> usize {
+    // u16::MAX means the observed maximum was saturated, i.e. unbounded.
+    let bound = |v: u16| {
+        if v == u16::MAX {
+            usize::MAX
+        } else {
+            v as usize
+        }
+    };
+    let max_len = bound(entry.max_param_len);
+    let max_alpha = bound(entry.max_param_alpha_run);
+    let mut alpha = 0usize;
+    for (i, &b) in s.iter().enumerate() {
+        alpha = if b.is_ascii_alphabetic() {
+            alpha + 1
+        } else {
+            0
+        };
+        // Parameters are tokens split on spaces, so they never contain one.
+        if i >= max_len
+            || alpha > max_alpha
+            || b == b' '
+            || (entry.all_params_digits && !b.is_ascii_digit())
+        {
+            return i;
+        }
+    }
+    s.len()
+}
+
+fn needle_can_span_params(entry: &TemplateEntry, needle: &[u8]) -> bool {
+    let n = needle.len();
+    let first_span = param_span(entry, needle);
+    if first_span >= n {
+        return true;
+    }
+    let mut literals = entry.pattern.split("{}").map(str::as_bytes);
+    // `at_param[j]`: `needle[..j]` is consumed exactly where the next parameter starts.
+    let mut at_param = vec![false; n];
+    let start_in_literal = |lit: &[u8], at_param: &mut [bool]| {
+        for j in 1..n.min(lit.len() + 1) {
+            at_param[j] |= lit.ends_with(&needle[..j]);
+        }
+    };
+    start_in_literal(literals.next().unwrap_or_default(), &mut at_param);
+
+    for lit in literals {
+        // `after_param[k]`: `needle[..k]` is consumed exactly where the parameter ends.
+        let mut after_param = vec![false; n];
+        after_param[1..=first_span].fill(true);
+        for j in 1..n {
+            if at_param[j] {
+                let span = param_span(entry, &needle[j..]);
+                if j + span >= n {
+                    return true;
+                }
+                after_param[j + 1..=j + span].fill(true);
             }
-            let prefix = &needle[..split];
-            let suffix = &needle[split..];
-            if (!left.is_empty() && left.ends_with(prefix))
-                || (!right.is_empty() && right.starts_with(suffix))
-            {
-                // Could only span if the remaining portion can fit in param(s)
-                if (entry.max_param_alpha_run as usize)
-                    >= longest_alpha_run(suffix).min(longest_alpha_run(prefix))
-                {
-                    return TemplateMatch::CandidateNeedsParams;
+        }
+        at_param.fill(false);
+        for k in 1..n {
+            if after_param[k] {
+                let rest = &needle[k..];
+                if lit.starts_with(rest) {
+                    return true;
+                }
+                if rest.starts_with(lit) {
+                    at_param[k + lit.len()] = true;
                 }
             }
         }
+        start_in_literal(lit, &mut at_param);
     }
-
-    TemplateMatch::DefiniteNoMatch
+    false
 }
 
-/// Soundly classifies a template entry against a regex (with optional required literal prefix).
+/// Properties of a regex that allow templates to be decided without decompressing parameters.
+/// Derived from the parsed regex, so repetition, alternation, and flags are handled soundly.
+#[derive(Debug, Default)]
+pub struct RegexShape {
+    /// Literal bytes every match starts with, when the regex is anchored at the start.
+    pub literal_prefix: Option<Vec<u8>>,
+    /// Every match ends, at the end of the input, with a digit.
+    ends_with_digits: bool,
+    /// For `<X><non-digit>[0-9]+$`: the regex `<X><non-digit>$`.
+    before_digits: Option<regex::bytes::Regex>,
+}
+
+impl RegexShape {
+    pub fn analyze(pattern: &str) -> Self {
+        use regex_syntax::hir::{Class, Hir, HirKind, Look};
+
+        let mut shape = Self::default();
+        let Ok(hir) = regex_syntax::ParserBuilder::new()
+            .utf8(false)
+            .build()
+            .parse(pattern)
+        else {
+            return shape;
+        };
+        let HirKind::Concat(parts) = hir.kind() else {
+            return shape;
+        };
+        if let [first, second, ..] = parts.as_slice()
+            && matches!(first.kind(), HirKind::Look(Look::Start))
+            && let HirKind::Literal(lit) = second.kind()
+        {
+            shape.literal_prefix = Some(lit.0.to_vec());
+        }
+        if let [head @ .., digits, end] = parts.as_slice()
+            && matches!(end.kind(), HirKind::Look(Look::End))
+            && let HirKind::Repetition(rep) = digits.kind()
+            && rep.min >= 1
+            && let HirKind::Class(class) = rep.sub.kind()
+        {
+            let ranges: Vec<(u32, u32)> = match class {
+                Class::Unicode(c) => c
+                    .iter()
+                    .map(|r| (r.start() as u32, r.end() as u32))
+                    .collect(),
+                Class::Bytes(c) => c
+                    .iter()
+                    .map(|r| (u32::from(r.start()), u32::from(r.end())))
+                    .collect(),
+            };
+            const DIGITS: (u32, u32) = (b'0' as u32, b'9' as u32);
+            // `\d` also matches non-ASCII digits: only its ASCII part has to be `[0-9]`.
+            shape.ends_with_digits = ranges.iter().all(|&r| r == DIGITS || r.0 > 0x7f);
+            if ranges == [DIGITS]
+                && rep.min == 1
+                && rep.max.is_none()
+                && let Some(HirKind::Literal(lit)) = head.last().map(Hir::kind)
+                && lit
+                    .0
+                    .last()
+                    .is_some_and(|b| b.is_ascii() && !b.is_ascii_digit())
+            {
+                let mut base = head.to_vec();
+                base.push(end.clone());
+                shape.before_digits = regex::bytes::Regex::new(&Hir::concat(base).to_string()).ok();
+            }
+        }
+        shape
+    }
+}
+
+/// Soundly classifies a template entry against a regex.
 /// Guaranteed zero false negatives.
 pub fn classify_template_regex(
     entry: &TemplateEntry,
     tid: u16,
-    regex_str: &str,
     re: &regex::bytes::Regex,
-    literal_prefix: Option<&str>,
+    shape: &RegexShape,
 ) -> TemplateMatch {
     if tid == RAW_FALLBACK_TID {
         return TemplateMatch::CandidateNeedsParams;
@@ -309,47 +426,37 @@ pub fn classify_template_regex(
         };
     }
 
+    let ends_with_non_digit = |s: &str| {
+        s.bytes()
+            .last()
+            .is_some_and(|b| b.is_ascii() && !b.is_ascii_digit())
+    };
     let tpl_prefix = entry.pattern.split("{}").next().unwrap_or("");
-    if let Some(req_pfx) = literal_prefix {
+    let tpl_suffix = entry.pattern.rsplit("{}").next().unwrap_or("");
+    if let Some(req_pfx) = &shape.literal_prefix {
         // Anchored prefix check: compare up to the shorter of the two
         let cmp_len = tpl_prefix.len().min(req_pfx.len());
-        if tpl_prefix.as_bytes()[..cmp_len] != req_pfx.as_bytes()[..cmp_len] {
+        if tpl_prefix.as_bytes()[..cmp_len] != req_pfx[..cmp_len] {
             return TemplateMatch::DefiniteNoMatch;
         }
     }
-
-    // If regex requires ending with `[0-9]+$` (or `\d+$`), any template with a non-empty static
-    // suffix ending in a non-digit can NEVER match.
-    let requires_trailing_digit = regex_str.ends_with("[0-9]+$") || regex_str.ends_with(r"\d+$");
-    if requires_trailing_digit {
-        let tpl_suffix = entry.pattern.rsplit("{}").next().unwrap_or("");
-        if tpl_suffix
-            .bytes()
-            .last()
-            .is_some_and(|b| !b.is_ascii_digit())
-        {
-            return TemplateMatch::DefiniteNoMatch;
-        }
+    if shape.ends_with_digits && ends_with_non_digit(tpl_suffix) {
+        return TemplateMatch::DefiniteNoMatch;
     }
 
-    // Exact proof for anchored prefix + `[0-9]+$` when template is `<prefix>{}` and all params are `[0-9]+`
+    // Exact proof for `<prefix>{}` with all-digit parameters: the trailing `[0-9]+` can only
+    // cover the parameter, so the rest of the regex must match the static prefix.
     if entry.param_count == 1
         && entry.all_params_digits
-        && entry.pattern.ends_with("{}")
-        && let Some(base_pat) = regex_str.strip_suffix("[0-9]+$")
-        && let Ok(base_re) = regex::bytes::Regex::new(&format!("{base_pat}$"))
+        && tpl_suffix.is_empty()
+        && ends_with_non_digit(tpl_prefix)
+        && let Some(base) = &shape.before_digits
     {
-        if base_re.is_match(tpl_prefix.as_bytes()) {
-            return TemplateMatch::DefiniteMatch;
-        }
-        // If tpl_prefix ends with a non-digit (like '/'), appending digits can never match base_pat + [0-9]+$
-        if tpl_prefix
-            .bytes()
-            .last()
-            .is_some_and(|b| !b.is_ascii_digit())
-        {
-            return TemplateMatch::DefiniteNoMatch;
-        }
+        return if base.is_match(tpl_prefix.as_bytes()) {
+            TemplateMatch::DefiniteMatch
+        } else {
+            TemplateMatch::DefiniteNoMatch
+        };
     }
 
     TemplateMatch::CandidateNeedsParams

@@ -77,7 +77,7 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
-    /// Compact small segments into target-sized immutable segments (crash-safe atomic swap)
+    /// Merge local segments smaller than --target-rows into target-sized immutable segments
     Compact {
         #[arg(long)]
         db: PathBuf,
@@ -173,6 +173,15 @@ enum Commands {
     },
 }
 
+/// Quotes a CSV field when needed (RFC 4180).
+fn csv_field(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", s.replace('"', "\"\"")).into()
+    } else {
+        s.into()
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
 
@@ -248,7 +257,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     QueryOutput::TopK { entries } => {
                         println!("key,count");
                         for (k, c) in entries {
-                            println!("{k},{c}");
+                            println!("{},{c}", csv_field(k));
                         }
                     }
                     QueryOutput::Histogram { buckets, .. } => {

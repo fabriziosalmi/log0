@@ -2,6 +2,32 @@
 
 All notable changes to `log0` are documented in this file.
 
+## [Unreleased]
+
+### Fixed: queries returning wrong results
+- Template pruning dropped matching rows when a `msg~` phrase spanned a variable token (`msg~"after 9 seconds"`) and for some `uri=~` regexes. Pruning is now checked by a differential test against a naive scan.
+- Fast paths assumed column types: `trace_id=`, `client_ip=`, `topk client_ip`, and `latency_ms>X status>=Y` failed or returned 0 when the inferred type differed (repeated IDs, `-` as IP, fractional latencies).
+- Numeric comparisons now work on float columns and on columns whose type drifted to text, and accept fractional literals (`duration>0.5`).
+- Operators inside quoted values (`msg~"a>=b"`) and backslashes in regexes (`uri=~"/\d+$"`) are read literally.
+- `severity` matching is case-insensitive and accepts aliases; `severity` and `stream` work with `~` and `=~`.
+- `!=` and `!~` are rejected instead of silently matching nothing. `limit 0` returns no rows. `topk` no longer counts rows without the field.
+
+### Fixed: ingestion
+- Timestamps with a UTC offset, `@timestamp`/`_timestamp`/`timestamp`/`time`, numeric epochs in s/ms/us/ns (including Caddy's fractional `ts`), and CLF dates are honored. Rows without a usable timestamp get the ingestion time instead of 1970.
+- A malformed JSON line or invalid UTF-8 no longer aborts `log0 ingest`; truncated JSON is kept as plain text.
+- Segments with very large rows could exceed the 128 MiB chunk limit and become unreadable; blocks are now split by size.
+- Integers above `i64::MAX` are preserved, and a missing `msg` is no longer returned as an empty string.
+- `/_bulk` accepts any spacing in action lines and handles `delete`; Loki push accepts structured metadata; OTLP keeps non-string bodies and double/array attributes, and honors `severityNumber` and `observedTimeUnixNano`.
+
+### Fixed: server and lifecycle
+- Background compaction rewrote the whole database at every interval once it held 8 or more full segments. Only local segments below the target size are merged now.
+- `log0 serve --syslog-udp` never exited on SIGTERM and lost its buffered rows when killed.
+- A failed compaction left duplicated rows behind. Merged segments are now published only when all are complete.
+- Loki `query_range` returns the newest rows (or oldest with `direction=forward`) instead of arbitrary ones, supports `=~` and `|~`, and answers 400 to LogQL it cannot honor instead of ignoring it.
+- `archive --keep-local` keeps the most recent segments by time, also after compaction.
+- Federated queries without an explicit `limit` respect the default limit. Flush and auto-compaction failures are counted in `/metrics`.
+- `export` keeps native value types without `--query`, and CSV output quotes fields.
+
 ## [1.0.0] - 2026-12-09
 
 Initial public release of `log0`: a single-node, NVMe-first, log-shaped data search engine written in Rust.
