@@ -251,6 +251,7 @@ fn property_column_cap_overflows_to_extra_kv() {
     let mut cursor = std::io::Cursor::new(ndjson.as_bytes());
     let cfg = IngestConfig {
         max_segment_rows: 100,
+        max_segment_bytes: usize::MAX,
         block_rows: 64,
         codec: CompressionCodec::Zstd,
         zstd_level: 3,

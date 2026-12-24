@@ -129,7 +129,7 @@ fn damaged_file_is_kept_aside() {
     log_and_crash(&db, 0..3);
     let path = db.logs().remove(0);
     let mut data = std::fs::read(&path).unwrap();
-    data[8 + 8 + 10] ^= 0xff;
+    data[8 + 12 + 10] ^= 0xff;
     std::fs::write(&path, &data).unwrap();
     let rec = db.recover();
     assert_eq!((rec.rows, rec.damaged.len()), (4, 1));
@@ -139,6 +139,73 @@ fn damaged_file_is_kept_aside() {
     std::fs::write(path.with_file_name("x.wal"), b"something else entirely").unwrap();
     let rec = db.recover();
     assert_eq!((rec.rows, rec.damaged.len()), (0, 1));
+
+    // Where the frames after a damaged length start is unknown, but they are not lost silently.
+    for offset in 0..12 {
+        for bit in 0..8 {
+            let db = TestDb::new("damagedheader");
+            log_and_crash(&db, 0..3);
+            let path = db.logs().remove(0);
+            let mut data = std::fs::read(&path).unwrap();
+            data[8 + offset] ^= 1 << bit;
+            std::fs::write(&path, &data).unwrap();
+            let rec = db.recover();
+            assert_eq!((rec.rows, rec.damaged.len()), (0, 1), "{offset} {bit}");
+        }
+    }
+}
+
+/// A crash right after storing the rows of a damaged file must not make the file disappear.
+#[test]
+fn damaged_file_is_kept_aside_after_a_second_crash() {
+    let db = TestDb::new("damagedtwice");
+    log_and_crash(&db, 0..3);
+    let path = db.logs().remove(0);
+    let mut data = std::fs::read(&path).unwrap();
+    data[8 + 12 + 10] ^= 0xff;
+    std::fs::write(&path, &data).unwrap();
+    let kept = db.recover().damaged.remove(0);
+    std::fs::rename(&kept, &path).unwrap();
+    let rec = db.recover();
+    assert_eq!((rec.rows, rec.damaged.len()), (0, 1));
+    assert_eq!(db.rows().len(), 4);
+}
+
+/// A row that fits in no segment must not make the database impossible to open.
+#[test]
+fn oversized_logged_row_is_set_aside() {
+    let db = TestDb::new("oversized");
+    let mut log = Wal::new(&db.0, WalSync::Always).unwrap();
+    let mut huge = row(1);
+    let text = "x".repeat(log0_core::MAX_ROW_BYTES);
+    huge.fields.push(("big".into(), CellValue::Str(text)));
+    let frame = wal::encode_frame(&[row(0), huge, row(2)]);
+    log.append([frame.as_slice()].into_iter()).unwrap();
+    drop(log);
+    let rec = db.recover();
+    assert_eq!((rec.rows, rec.damaged.len()), (2, 1));
+    assert_eq!(db.recover(), Recovery::default());
+}
+
+/// The server died after writing a segment and before deleting its log. If the segment then
+/// expires, its rows must not come back.
+#[test]
+fn pruned_rows_are_not_replayed() {
+    let db = TestDb::new("pruned");
+    let mut log = Wal::new(&db.0, WalSync::Always).unwrap();
+    log.append([wal::encode_frame(&[row(0)]).as_slice()].into_iter())
+        .unwrap();
+    let mut builder = IngestConfig::default().new_builder();
+    let row = row(0);
+    builder.push_row(row.ts_ns, &row.stream, row.severity, row.fields);
+    builder.wal_ids = vec![log.current_id().unwrap().to_string()];
+    write_segment(&db.0, &builder).unwrap();
+    let rep = log0_core::prune_before(&db.0, row.ts_ns + 1).unwrap();
+    assert_eq!(rep.rows_removed, 1);
+    // Also fine if the server is still alive.
+    log.rotate().unwrap();
+    assert_eq!(db.recover(), Recovery::default());
+    assert!(db.rows().is_empty());
 }
 
 /// A crash between writing a segment and deleting its log must not store rows twice, even if

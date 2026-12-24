@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::fast_json::{ParsedRow, parse_log_line_auto};
+use crate::fast_json::{MAX_ROW_BYTES, ParsedRow, parse_log_line_auto};
 use crate::segment::{SegmentBuilder, SegmentError};
 use crate::store::write_segment;
 use crate::types::CompressionCodec;
@@ -16,6 +16,8 @@ use crate::types::CompressionCodec;
 #[derive(Clone, Debug)]
 pub struct IngestConfig {
     pub max_segment_rows: usize,
+    /// Memory that the rows of one segment may take before they are written, roughly.
+    pub max_segment_bytes: usize,
     pub block_rows: usize,
     pub codec: CompressionCodec,
     pub zstd_level: i32,
@@ -25,7 +27,8 @@ pub struct IngestConfig {
 impl Default for IngestConfig {
     fn default() -> Self {
         Self {
-            max_segment_rows: 262_144, // 4 blocks of 64k rows -> bounded RSS
+            max_segment_rows: 262_144, // 4 blocks of 64k rows
+            max_segment_bytes: 512 * 1024 * 1024,
             block_rows: 65_536,
             codec: CompressionCodec::Zstd,
             zstd_level: 3,
@@ -43,6 +46,11 @@ impl IngestConfig {
             self.zstd_level,
             self.max_columns,
         )
+    }
+
+    /// Whether `builder` holds as much as a segment should.
+    pub fn is_full(&self, builder: &SegmentBuilder) -> bool {
+        builder.len() >= self.max_segment_rows || builder.mem_bytes() >= self.max_segment_bytes
     }
 }
 
@@ -105,12 +113,14 @@ pub struct Ingestor<'a> {
     out_dir: &'a Path,
     cfg: &'a IngestConfig,
     lines: Vec<String>,
+    line_bytes: usize,
     builder: SegmentBuilder,
     stats: IngestStats,
 }
 
 impl<'a> Ingestor<'a> {
     const PARSE_BATCH: usize = 32_768;
+    const PARSE_BATCH_BYTES: usize = 32 * 1024 * 1024;
 
     pub fn new(out_dir: &'a Path, cfg: &'a IngestConfig) -> Result<Self, SegmentError> {
         fs::create_dir_all(out_dir)?;
@@ -118,6 +128,7 @@ impl<'a> Ingestor<'a> {
             out_dir,
             cfg,
             lines: Vec::with_capacity(Self::PARSE_BATCH),
+            line_bytes: 0,
             builder: cfg.new_builder(),
             stats: IngestStats::default(),
         })
@@ -131,8 +142,10 @@ impl<'a> Ingestor<'a> {
             return Ok(());
         }
         // Real-world logs contain stray non-UTF-8 bytes: replace them instead of aborting.
-        self.lines.push(String::from_utf8_lossy(line).into_owned());
-        if self.lines.len() >= Self::PARSE_BATCH {
+        let line = String::from_utf8_lossy(line).into_owned();
+        self.line_bytes += line.len();
+        self.lines.push(line);
+        if self.lines.len() >= Self::PARSE_BATCH || self.line_bytes >= Self::PARSE_BATCH_BYTES {
             self.parse_batch()?;
         }
         Ok(())
@@ -145,11 +158,20 @@ impl<'a> Ingestor<'a> {
             .map(|l| parse_log_line_auto(l))
             .collect();
         self.lines.clear();
+        self.line_bytes = 0;
         for row in parsed? {
+            let bytes = row.mem_bytes();
+            if bytes > MAX_ROW_BYTES {
+                // Keep what was read before it.
+                self.write_segment()?;
+                return Err(SegmentError::Invalid(format!(
+                    "a row of {bytes} bytes is over the limit of {MAX_ROW_BYTES} bytes"
+                )));
+            }
             self.builder
                 .push_row(row.ts_ns, &row.stream, row.severity, row.fields);
             self.stats.rows_ingested += 1;
-            if self.builder.len() >= self.cfg.max_segment_rows {
+            if self.cfg.is_full(&self.builder) {
                 self.write_segment()?;
             }
         }

@@ -56,9 +56,14 @@ pub fn longest_alpha_run(s: &str) -> usize {
     best
 }
 
+/// Patterns are kept in the manifest, so long texts that share nothing must not become one.
+fn max_pattern_len(params: &[&str]) -> usize {
+    if params.is_empty() { 256 } else { 4096 }
+}
+
 /// Extracts a lossless template pattern and variable parameters from a log message
 /// or a URL/URI path.
-/// Returns `None` if the string contains literal `{}`, newlines, or > 16 parameters
+/// Returns `None` if the string contains literal `{}`, newlines, > 16 parameters, or too much text
 /// (in which case it falls back cleanly to `RAW_FALLBACK_TID`).
 pub fn extract_template(msg: &str) -> Option<(String, Vec<&str>)> {
     if msg.is_empty() || msg.contains("{}") || msg.contains('\n') {
@@ -97,7 +102,7 @@ pub fn extract_template(msg: &str) -> Option<(String, Vec<&str>)> {
         }
     }
 
-    if params.is_empty() && pattern.len() > 256 {
+    if pattern.len() > max_pattern_len(&params) {
         return None;
     }
     Some((pattern, params))
@@ -134,7 +139,7 @@ fn extract_path_template(uri: &str) -> Option<(String, Vec<&str>)> {
             pattern.push_str(seg);
         }
     }
-    if params.is_empty() && pattern.len() > 256 {
+    if pattern.len() > max_pattern_len(&params) {
         return None;
     }
     Some((pattern, params))

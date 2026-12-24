@@ -389,6 +389,43 @@ fn compaction_converges_and_preserves_rows() {
 }
 
 #[test]
+fn segments_are_limited_by_memory_too() {
+    let db = TestDb::new("membytes");
+    let cfg = IngestConfig {
+        max_segment_bytes: 1 << 20,
+        ..IngestConfig::default()
+    };
+    let data: String = (0..64)
+        .map(|i| {
+            let ts = 1_767_225_600 + i;
+            format!(
+                "{{\"ts\":{ts},\"n\":{i},\"msg\":\"{}\"}}\n",
+                "x".repeat(100_000)
+            )
+        })
+        .collect();
+    db.ingest(data.as_bytes(), &cfg);
+    assert_eq!((db.names().len(), db.count("*")), (6, 64));
+    // They are as large as they should be: merging them would take more memory than allowed.
+    assert_eq!(compact(&db, 1000, &cfg).unwrap().rows_compacted, 0);
+    let cfg = IngestConfig::default();
+    assert_eq!(compact(&db, 1000, &cfg).unwrap().segments_after, 1);
+    assert_eq!(db.count("*"), 64);
+}
+
+#[test]
+fn oversized_line_is_an_error_after_the_rows_before_it() {
+    let db = TestDb::new("oversizedline");
+    // Invalid UTF-8 takes three times the space once replaced.
+    let mut data = b"{\"n\":1}\n".to_vec();
+    data.resize(data.len() + log0_core::MAX_ROW_BYTES / 2, 0xff);
+    data.extend(b"\n{\"n\":2}\n");
+    let res = log0_core::ingest_ndjson_reader(&mut &data[..], &db.0, &IngestConfig::default());
+    assert!(res.unwrap_err().to_string().contains("over the limit"));
+    assert_eq!(db.count("*"), 1);
+}
+
+#[test]
 fn failed_compaction_leaves_every_row_in_place() {
     let db = TestDb::new("compactfail");
     let cfg = small_cfg(256);

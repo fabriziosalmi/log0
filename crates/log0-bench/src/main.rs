@@ -183,10 +183,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             let cfg = log0_core::IngestConfig {
                 max_segment_rows,
-                block_rows: 65_536,
                 codec: comp,
                 zstd_level,
-                max_columns: 256,
+                ..log0_core::IngestConfig::default()
             };
             let t0 = Instant::now();
             let stats = log0_core::ingest_ndjson(&input, &out, &cfg)?;
@@ -532,10 +531,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let cfg = log0_core::IngestConfig {
                 max_segment_rows,
-                block_rows: 65_536,
                 codec: log0_core::CompressionCodec::Zstd,
                 zstd_level: 3,
-                max_columns: 256,
+                ..log0_core::IngestConfig::default()
             };
             let t_ing = Instant::now();
             let mut buf_reader = std::io::BufReader::with_capacity(1024 * 1024, &mut reader_end);

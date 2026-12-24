@@ -136,6 +136,7 @@ pub async fn run_auto_compaction(
                 &store.snapshot(),
                 compactor.target_rows,
                 compactor.max_span_ns,
+                compactor.ingest.max_segment_bytes,
             );
             if small >= min_segments.max(2) {
                 compactor.run(&store, &metrics)?;
@@ -379,7 +380,7 @@ impl Buffer {
     }
 
     fn must_flush(&self) -> bool {
-        self.builder.len() >= self.cfg.max_segment_rows || self.wal.is_broken()
+        self.cfg.is_full(&self.builder) || self.wal.is_broken()
     }
 
     fn count_buffered(&self) {

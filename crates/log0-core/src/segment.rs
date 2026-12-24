@@ -120,6 +120,7 @@ pub struct SegmentBuilder {
     col_names: Vec<String>,
     col_values: Vec<Vec<CellValue>>,
     extra_kv_col: Option<usize>,
+    text_bytes: usize,
     /// Write-ahead log files whose rows are all in this buffer.
     pub wal_ids: Vec<String>,
 }
@@ -146,6 +147,7 @@ impl SegmentBuilder {
             col_names: Vec::with_capacity(32),
             col_values: Vec::with_capacity(32),
             extra_kv_col: None,
+            text_bytes: 0,
             wal_ids: Vec::new(),
         }
     }
@@ -156,6 +158,11 @@ impl SegmentBuilder {
 
     pub fn is_empty(&self) -> bool {
         self.ts.is_empty()
+    }
+
+    /// Memory taken by the rows, roughly.
+    pub fn mem_bytes(&self) -> usize {
+        self.text_bytes + self.len() * self.col_names.len() * size_of::<CellValue>()
     }
 
     fn intern_stream(&mut self, stream: &str) -> u32 {
@@ -207,6 +214,7 @@ impl SegmentBuilder {
             if matches!(val, CellValue::Null) && !self.col_map.contains_key(&name) {
                 continue;
             }
+            self.text_bytes += val.text_len();
             if let Some(cidx) = self.intern_col(&name, row_idx) {
                 if self.col_values[cidx].len() == row_idx {
                     self.col_values[cidx].push(val);
@@ -363,7 +371,7 @@ impl SegmentBuilder {
 
         // 3. Extract segment-level templates for any TemplatedMsg column
         let mut tb = TemplateTableBuilder::new();
-        let mut templated_cols: HashMap<usize, (Vec<u16>, Vec<Vec<String>>)> = HashMap::new();
+        let mut templated_cols: HashMap<usize, (Vec<u16>, Vec<Vec<&str>>)> = HashMap::new();
         for (c_idx, &ct) in col_types.iter().enumerate() {
             if ct == ColumnType::TemplatedMsg {
                 let mut tids = Vec::with_capacity(nrows);
@@ -373,7 +381,7 @@ impl SegmentBuilder {
                         CellValue::Str(s) => {
                             let (tid, params) = tb.intern(s);
                             tids.push(tid);
-                            all_params.push(params.into_iter().map(str::to_string).collect());
+                            all_params.push(params);
                         }
                         _ => {
                             tids.push(RAW_FALLBACK_TID);
@@ -659,12 +667,7 @@ impl SegmentBuilder {
                         ColumnType::TemplatedMsg => {
                             let (all_tids, all_params) = &templated_cols[&c_idx];
                             let b_tids = &all_tids[start..end];
-                            let b_params: Vec<Vec<&str>> = all_params[start..end]
-                                .iter()
-                                .map(|row| row.iter().map(String::as_str).collect())
-                                .collect();
-
-                            let raw_params = encode_template_params(&b_params);
+                            let raw_params = encode_template_params(&all_params[start..end]);
                             let (comp_p, crc_p) = compress_chunk(&raw_params, codec, zstd_level)?;
                             aux_chunk = Some((comp_p, raw_params.len() as u32, crc_p));
 
@@ -951,6 +954,19 @@ impl SegmentReader {
             col_index,
             stream_index,
         })
+    }
+
+    /// Memory that the rows would take in a `SegmentBuilder`, roughly.
+    pub(crate) fn mem_bytes(&self) -> usize {
+        let m = &self.manifest;
+        let raw = |chunks: &[Option<ChunkRef>]| -> usize {
+            chunks.iter().flatten().map(|c| c.raw_len as usize).sum()
+        };
+        let text = m
+            .blocks
+            .iter()
+            .map(|b| raw(&b.col_chunks) + raw(&b.col_aux_chunks));
+        text.sum::<usize>() + m.rows * m.columns.len() * size_of::<CellValue>()
     }
 
     /// Returns true if this segment's `data.l0b` is backed by S3 cold storage.

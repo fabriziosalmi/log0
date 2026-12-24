@@ -313,13 +313,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         } => {
             let cfg = IngestConfig {
                 max_segment_rows,
-                block_rows: 65_536,
                 codec: match codec {
                     CodecArg::Zstd => CompressionCodec::Zstd,
                     CodecArg::Lz4 => CompressionCodec::Lz4,
                 },
                 zstd_level,
-                max_columns: 256,
+                ..IngestConfig::default()
             };
             let t0 = Instant::now();
             let stats = if input == "-" {
@@ -473,13 +472,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         } => {
             let cfg = IngestConfig {
                 max_segment_rows: target_rows,
-                block_rows: 65_536,
                 codec: match codec {
                     CodecArg::Zstd => CompressionCodec::Zstd,
                     CodecArg::Lz4 => CompressionCodec::Lz4,
                 },
                 zstd_level,
-                max_columns: 256,
+                ..IngestConfig::default()
             };
             let t0 = Instant::now();
             let rep = compact_segments(&db, target_rows, DEFAULT_MAX_SPAN_NS, &cfg)?;

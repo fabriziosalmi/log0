@@ -7,21 +7,23 @@
 //! segment, the segment records the file's id in its manifest, and then the file is deleted. A
 //! file whose id is in a manifest is therefore already stored, and is not replayed after a crash.
 //!
-//! A file is a magic number followed by frames of `[u32 length][u32 CRC-32][LZ4 payload]`.
+//! A file is a magic number followed by frames of
+//! `[u32 length][u32 CRC-32 of the payload][u32 CRC-32 of these 8 bytes][LZ4 payload]`.
+//! Without the second checksum, a damaged length would look like a write cut short by a crash.
 
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
-use crate::fast_json::ParsedRow;
+use crate::fast_json::{MAX_ROW_BYTES, ParsedRow};
 use crate::ingest::IngestConfig;
 use crate::segment::{SegmentError, SegmentManifest};
-use crate::store::{list_segment_dirs, sync_dir, unique_dir, write_segment};
+use crate::store::{MaintenanceLock, list_segment_dirs, sync_dir, unique_dir, write_segment};
 use crate::types::CellValue;
 
 const MAGIC: &[u8; 8] = b"l0wal\x01\r\n";
-const FRAME_HEADER: usize = 8;
+const FRAME_HEADER: usize = 12;
 
 /// When an append is considered done.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -45,6 +47,14 @@ fn wal_path(db_dir: &Path, id: &str) -> PathBuf {
 /// Whether rows logged under `id` could still be replayed.
 pub(crate) fn exists(db_dir: &Path, id: &str) -> bool {
     wal_path(db_dir, id).exists()
+}
+
+/// Deletes the log `id`, whose rows are no longer needed.
+pub(crate) fn forget(db_dir: &Path, id: &str) -> io::Result<()> {
+    match fs::remove_file(wal_path(db_dir, id)) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        res => res,
+    }
 }
 
 /// Encodes rows as one frame. A frame is replayed entirely or not at all.
@@ -83,6 +93,7 @@ pub fn encode_frame(rows: &[ParsedRow]) -> Vec<u8> {
     let mut frame = Vec::with_capacity(FRAME_HEADER + payload.len());
     frame.extend((payload.len() as u32).to_le_bytes());
     frame.extend(crc32fast::hash(&payload).to_le_bytes());
+    frame.extend(crc32fast::hash(&frame).to_le_bytes());
     frame.extend(payload);
     frame
 }
@@ -155,20 +166,32 @@ fn read_frames(data: &[u8], mut on_rows: impl FnMut(Vec<ParsedRow>)) -> (bool, u
     let mut reader = Reader(frames);
     let mut damaged = false;
     loop {
-        let rest = reader.0.len();
-        let frame = (|| {
-            let len = reader.u32().filter(|&n| n > 0)?;
-            let crc = u32::from_le_bytes(reader.array()?);
-            Some((crc, reader.bytes(len)?))
-        })();
-        // Out of data: the end, or a write cut short by a crash, which nobody was told about.
-        let Some((crc, payload)) = frame else {
-            return (damaged, rest);
+        let rest = reader.0;
+        let Some(header) = reader.array::<8>() else {
+            return (damaged, rest.len());
         };
-        let intact = crc32fast::hash(payload) == crc;
+        let Some(header_crc) = reader.array() else {
+            return (damaged, rest.len());
+        };
+        if crc32fast::hash(&header) != u32::from_le_bytes(header_crc) {
+            // Some file systems leave zeros instead of a shorter file. For anything else, where
+            // the next frame starts is unknown.
+            return match rest.iter().all(|&b| b == 0) {
+                true => (damaged, rest.len()),
+                false => (true, 0),
+            };
+        }
+        let mut header = Reader(&header);
+        let (Some(len), Some(crc)) = (header.u32(), header.u32()) else {
+            unreachable!("8 bytes")
+        };
+        // A write cut short by a crash, which nobody was told about.
+        let Some(payload) = reader.bytes(len) else {
+            return (damaged, rest.len());
+        };
+        let intact = crc32fast::hash(payload) as usize == crc;
         match intact.then(|| decode_payload(payload)).flatten() {
             Some(rows) => on_rows(rows),
-            None if reader.0.is_empty() => return (damaged, rest),
             None => damaged = true,
         }
     }
@@ -186,6 +209,9 @@ pub struct Recovery {
 
 /// Turns what a previous process left in the log into segments. No other process may be
 /// appending to the log.
+///
+/// An unwritable segment is an error, and leaves the log as it is. Rows that no segment could
+/// ever hold are treated as damage, as they would otherwise prevent every start.
 pub fn recover(db_dir: &Path, cfg: &IngestConfig) -> Result<Recovery, SegmentError> {
     let mut recovery = Recovery::default();
     let mut ids = Vec::new();
@@ -200,6 +226,8 @@ pub fn recover(db_dir: &Path, cfg: &IngestConfig) -> Result<Recovery, SegmentErr
         Err(e) => return Err(e.into()),
     }
     ids.sort();
+    // Segments must not be merged or deleted between reading their manifests and the logs.
+    let _lock = MaintenanceLock::acquire(db_dir)?;
 
     let mut stored = HashSet::new();
     if !ids.is_empty() {
@@ -211,23 +239,28 @@ pub fn recover(db_dir: &Path, cfg: &IngestConfig) -> Result<Recovery, SegmentErr
     }
     for id in ids {
         let path = wal_path(db_dir, &id);
-        let mut damaged = false;
-        if !stored.contains(&id) {
-            let mut builder = cfg.new_builder();
-            let incomplete;
-            (damaged, incomplete) = read_frames(&fs::read(&path)?, |rows| {
-                for row in rows {
+        let is_stored = stored.contains(&id);
+        let mut builder = cfg.new_builder();
+        let mut oversized = false;
+        // Read even if it is stored: a crash may have come before a damaged file was set aside.
+        let (damaged, incomplete) = read_frames(&fs::read(&path)?, |rows| {
+            for row in rows {
+                if row.mem_bytes() > MAX_ROW_BYTES {
+                    oversized = true;
+                } else if !is_stored {
                     builder.push_row(row.ts_ns, &row.stream, row.severity, row.fields);
                 }
-            });
-            recovery.incomplete_bytes += incomplete;
-            if !builder.is_empty() {
-                recovery.rows += builder.len();
-                builder.wal_ids.push(id);
-                write_segment(db_dir, &builder)?;
             }
+        });
+        if !is_stored {
+            recovery.incomplete_bytes += incomplete;
         }
-        if damaged {
+        if !builder.is_empty() {
+            recovery.rows += builder.len();
+            builder.wal_ids.push(id);
+            write_segment(db_dir, &builder)?;
+        }
+        if damaged || oversized {
             let kept = path.with_extension("wal.damaged");
             fs::rename(&path, &kept)?;
             recovery.damaged.push(kept);
@@ -341,7 +374,7 @@ impl Wal {
     pub fn rotate(&mut self) -> io::Result<()> {
         self.broken = false;
         match self.current.take() {
-            Some(cur) => fs::remove_file(wal_path(&self.db_dir, &cur.id)),
+            Some(cur) => forget(&self.db_dir, &cur.id),
             None => Ok(()),
         }
     }
