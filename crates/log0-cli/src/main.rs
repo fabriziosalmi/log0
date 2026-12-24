@@ -1,19 +1,21 @@
 // SPDX-FileCopyrightText: 2026 Fabrizio Salmi <https://github.com/fabriziosalmi>
 // SPDX-License-Identifier: Apache-2.0
 
+mod engine;
 mod mcp;
 mod openobserve;
 mod peers;
 mod server;
 
-use std::io::{self, BufReader};
-use std::path::PathBuf;
-use std::time::Instant;
+use std::io::{self, BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::RecvTimeoutError;
+use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand, ValueEnum};
 use log0_core::{
-    CompressionCodec, DEFAULT_MAX_SPAN_NS, Database, IngestConfig, QueryOptions, QueryOutput,
-    archive_segments_to_s3, compact_segments, ingest_ndjson, ingest_ndjson_reader,
+    CompressionCodec, DEFAULT_MAX_SPAN_NS, Database, IngestConfig, IngestStats, Ingestor,
+    QueryOptions, QueryOutput, WalSync, archive_segments_to_s3, compact_segments, ingest_ndjson,
     inspect_database, prune_before, time::parse_rfc3339_ns,
 };
 
@@ -41,6 +43,13 @@ enum CodecArg {
     Lz4,
 }
 
+#[derive(Copy, Clone, Debug, ValueEnum)]
+enum WalSyncArg {
+    Always,
+    Os,
+    Off,
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Ingest NDJSON logs (plain file, .zst, or '-' for stdin) into l0seg v2 segments
@@ -56,6 +65,9 @@ enum Commands {
         zstd_level: i32,
         #[arg(long, default_value_t = 262_144)]
         max_segment_rows: usize,
+        /// With '-': store rows at most this many seconds after they are read
+        #[arg(long, default_value_t = 5)]
+        flush_secs: u64,
     },
     /// Query a log0 database using the pipe query language
     Query {
@@ -133,6 +145,10 @@ enum Commands {
         /// Optional bearer token protecting all HTTP routes except /health (also reads LOG0_AUTH_TOKEN env)
         #[arg(long, env = "LOG0_AUTH_TOKEN")]
         auth_token: Option<String>,
+        /// When an ingestion request is acknowledged: once its rows are on stable storage (always),
+        /// in the OS cache (os: lost on power failure), or only in memory (off: lost on any crash)
+        #[arg(long, value_enum, default_value_t = WalSyncArg::Always)]
+        wal_sync: WalSyncArg,
     },
     /// Offload immutable segment data.l0b files to S3 cold storage (keeping manifest.json + index.l0i local)
     Archive {
@@ -182,6 +198,88 @@ fn csv_field(s: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// Ingests lines from stdin, which may never end (`tail -F app.log | log0 ingest --db logs -`):
+/// rows are stored every `flush_every`, and on Ctrl-C or SIGTERM.
+fn ingest_stdin(
+    db: &Path,
+    cfg: &IngestConfig,
+    flush_every: Duration,
+) -> Result<IngestStats, Box<dyn std::error::Error>> {
+    enum Input {
+        Lines(Vec<Vec<u8>>),
+        Failed(io::Error),
+        Stop,
+    }
+    let (tx, rx) = std::sync::mpsc::sync_channel(16);
+    let signals = tx.clone();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build();
+        if let Ok(rt) = rt {
+            rt.block_on(server::shutdown_signal());
+            let _ = signals.send(Input::Stop);
+        }
+    });
+    std::thread::spawn(move || {
+        const MAX_LINES: usize = 4096;
+        let mut stdin = BufReader::with_capacity(1024 * 1024, io::stdin());
+        let mut lines = Vec::new();
+        loop {
+            let mut line = Vec::new();
+            let read = stdin.read_until(b'\n', &mut line);
+            let more = matches!(read, Ok(n) if n > 0);
+            if more {
+                lines.push(line);
+            }
+            // Passes on what was read before a read that may block.
+            if (!more || stdin.buffer().is_empty() || lines.len() >= MAX_LINES)
+                && !lines.is_empty()
+                && tx.send(Input::Lines(std::mem::take(&mut lines))).is_err()
+            {
+                return;
+            }
+            if let Err(e) = read {
+                let _ = tx.send(Input::Failed(e));
+                return;
+            }
+            if !more {
+                let _ = tx.send(Input::Stop);
+                return;
+            }
+        }
+    });
+
+    let mut ingestor = Ingestor::new(db, cfg)?;
+    // When the oldest line not stored yet is due.
+    let mut due: Option<Instant> = None;
+    loop {
+        let wait = due.map_or(Duration::MAX, |t| {
+            t.saturating_duration_since(Instant::now())
+        });
+        match rx.recv_timeout(wait) {
+            Ok(Input::Lines(lines)) => {
+                for line in lines {
+                    ingestor.push_line(&line)?;
+                }
+                due.get_or_insert_with(|| Instant::now() + flush_every);
+            }
+            Ok(Input::Failed(e)) => {
+                ingestor.finish()?;
+                return Err(e.into());
+            }
+            Ok(Input::Stop) | Err(RecvTimeoutError::Disconnected) => {
+                return Ok(ingestor.finish()?);
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        if due.is_some_and(|t| t <= Instant::now()) {
+            ingestor.flush()?;
+            due = None;
+        }
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
 
@@ -192,6 +290,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             codec,
             zstd_level,
             max_segment_rows,
+            flush_secs,
         } => {
             let cfg = IngestConfig {
                 max_segment_rows,
@@ -205,9 +304,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             let t0 = Instant::now();
             let stats = if input == "-" {
-                let stdin = io::stdin();
-                let mut reader = BufReader::with_capacity(1024 * 1024, stdin.lock());
-                ingest_ndjson_reader(&mut reader, &db, &cfg)?
+                ingest_stdin(&db, &cfg, Duration::from_secs(flush_secs.max(1)))?
             } else {
                 ingest_ndjson(std::path::Path::new(&input), &db, &cfg)?
             };
@@ -401,6 +498,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             peer_timeout_ms,
             peer_strict,
             auth_token,
+            wal_sync,
         } => {
             server::run_serve(server::ServeConfig {
                 db_dir: db,
@@ -420,6 +518,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 peer_timeout_ms,
                 peer_strict,
                 auth_token,
+                wal_sync: match wal_sync {
+                    WalSyncArg::Always => WalSync::Always,
+                    WalSyncArg::Os => WalSync::Os,
+                    WalSyncArg::Off => WalSync::Off,
+                },
             })?;
         }
         Commands::Archive {

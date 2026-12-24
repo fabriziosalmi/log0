@@ -5,6 +5,9 @@ All notable changes to `log0` are documented in this file.
 ## [Unreleased]
 
 ### Added
+- Write-ahead log in `serve`: an ingestion request is acknowledged once its rows survive a crash, and they are recovered at the next start, exactly once. `--wal-sync always|os|off` trades durability for speed. Concurrent requests share an fsync.
+- `log0 ingest -` stores rows every `--flush-secs` (default 5), and on Ctrl-C or SIGTERM, so it can follow a live stream (`tail -F app.log | log0 ingest --db logs -`).
+- Metrics `log0_wal_errors_total`, `log0_rejected_rows_total`, and `log0_buffered_rows`.
 - Query language: `!=`, `!~`, `!=~`, `NOT`, `OR`, parentheses, `not in`, and `not contains`. A negated term is the exact complement, so rows without the field match it.
 
 ### Fixed: segments lost, duplicated, or hidden
@@ -16,6 +19,9 @@ All notable changes to `log0` are documented in this file.
 - One unreadable segment no longer blocks the compaction of the others.
 
 ### Changed
+- `serve` answers 503, which shippers retry, when it cannot store rows (for example on a full disk). It used to answer 200 and drop them.
+- `serve` refuses to start on a database directory that another `serve` is using.
+- Memory used by ingestion requests in progress is bounded, and syslog datagrams are written in batches.
 - Queries outside the Q1-Q10 fast paths read only the columns they need, prune with zone maps, Bloom filters, and templates, run in parallel, and build rows only for the final `limit`. On the 1M-row corpora, on 4 cores, typical ad-hoc filters went from about 1.1 s to 1-60 ms.
 - `--explain`, `/query`, and MCP report the chunks and bytes actually read by those queries.
 - Queries in `serve` run on snapshots: they no longer block, and are not blocked by, flushes and compactions. Compaction runs in the background.
