@@ -6,6 +6,9 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+# To delete old logs, add for example "--retention 30d" to ExecStart.
+# LOG0_AUTH_TOKEN=... can be set in this file.
+EnvironmentFile=-/etc/log0/environment
 DynamicUser=yes
 StateDirectory=log0
 StateDirectoryMode=0750

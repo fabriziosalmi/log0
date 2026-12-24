@@ -22,6 +22,8 @@ curl -sS -X POST http://127.0.0.1:9420/insert/ndjson --data-binary "
 curl -sS -X POST http://127.0.0.1:9420/internal/flush
 ```
 
+The dashboard shows them at once. In **Explore**, try `{severity="error"} |= "timed out"` or `sum by (stream) (count_over_time({status=~"5.."} [5m]))`.
+
 ## Stop and Clean Up
 
 ```bash
