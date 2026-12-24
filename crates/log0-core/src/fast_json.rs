@@ -9,6 +9,7 @@ use crate::segment::SegmentError;
 use crate::time::{epoch_f64_to_ns, epoch_to_ns, parse_clf_ns, parse_rfc3339_ns};
 use crate::types::{CellValue, parse_canonical_ip, severity_to_u8};
 
+#[derive(Clone, Debug, PartialEq)]
 pub struct ParsedRow {
     pub ts_ns: i64,
     pub stream: String,
@@ -128,8 +129,18 @@ fn parse_plain_text(line: &str) -> ParsedRow {
     {
         ts_ns = parsed;
     }
+    ParsedRow {
+        ts_ns,
+        stream: "plain".to_string(),
+        severity: infer_severity(line),
+        fields: vec![("msg".to_string(), CellValue::Str(line.to_string()))],
+    }
+}
+
+/// Guesses the severity of a line that does not state it in a known field.
+pub fn infer_severity(line: &str) -> u8 {
     let upper = line.to_ascii_uppercase();
-    let severity = if upper.contains("FATAL") || upper.contains("CRIT") {
+    if upper.contains("FATAL") || upper.contains("CRIT") {
         severity_to_u8("fatal")
     } else if upper.contains("ERROR") || upper.contains("ERR ") {
         severity_to_u8("error")
@@ -139,13 +150,6 @@ fn parse_plain_text(line: &str) -> ParsedRow {
         severity_to_u8("debug")
     } else {
         severity_to_u8("info")
-    };
-
-    ParsedRow {
-        ts_ns,
-        stream: "plain".to_string(),
-        severity,
-        fields: vec![("msg".to_string(), CellValue::Str(line.to_string()))],
     }
 }
 
@@ -249,7 +253,14 @@ fn try_parse_flat(s: &str) -> Option<ParsedRow> {
             b'"' => {
                 let val_str = scan_simple_str(s, b, &mut i)?;
                 match key {
-                    "ts" => ts_ns = cell_to_ts_ns(&CellValue::Str(val_str.to_string())),
+                    "ts" => {
+                        let cell = CellValue::Str(val_str.to_string());
+                        ts_ns = cell_to_ts_ns(&cell);
+                        if ts_ns.is_none() {
+                            // Not a time, but still data.
+                            fields.push((key.to_string(), cell));
+                        }
+                    }
                     "stream" => stream = val_str.to_string(),
                     "severity" => severity = Some(severity_to_u8(val_str)),
                     _ => fields.push((key.to_string(), CellValue::Str(val_str.to_string()))),
@@ -351,15 +362,15 @@ fn parse_fallback_serde(trimmed: &str) -> Result<ParsedRow, SegmentError> {
 
     for (k, v) in obj {
         match k.as_str() {
-            "ts" => ts_ns = cell_to_ts_ns(&CellValue::from_json(v)),
-            "stream" => {
-                if let Some(s) = v.as_str() {
-                    stream = s.to_string();
-                }
+            "stream" if v.is_string() => stream = v.as_str().unwrap_or_default().to_string(),
+            "severity" if v.is_string() => {
+                severity = Some(severity_to_u8(v.as_str().unwrap_or_default()));
             }
-            "severity" => {
-                if let Some(s) = v.as_str() {
-                    severity = Some(severity_to_u8(s));
+            "ts" => {
+                let cell = CellValue::from_json(v);
+                ts_ns = cell_to_ts_ns(&cell);
+                if ts_ns.is_none() {
+                    fields.push((k, cell));
                 }
             }
             _ => fields.push((k, CellValue::from_json(v))),

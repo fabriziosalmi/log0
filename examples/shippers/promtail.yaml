@@ -1,0 +1,18 @@
+# Promtail recipe for log0 (Loki push API)
+# Run: promtail -config.file=examples/shippers/promtail.yaml
+
+positions:
+  filename: /var/lib/promtail/positions.yaml
+
+clients:
+  - url: http://127.0.0.1:9420/loki/api/v1/push
+    # bearer_token: <the --auth-token of log0 serve>
+
+scrape_configs:
+  - job_name: varlogs
+    static_configs:
+      - targets: [localhost]
+        labels:
+          # Becomes the log0 stream.
+          job: varlogs
+          __path__: /var/log/*.log

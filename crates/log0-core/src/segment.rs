@@ -39,7 +39,7 @@ pub enum SegmentError {
     Json(#[from] serde_json::Error),
     #[error("codec error: {0}")]
     Codec(#[from] CodecError),
-    #[error("invalid segment: {0}")]
+    #[error("{0}")]
     Invalid(String),
 }
 

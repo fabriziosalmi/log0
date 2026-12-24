@@ -5,6 +5,12 @@ All notable changes to `log0` are documented in this file.
 ## [Unreleased]
 
 ### Added
+- Protobuf in the Loki push API (with Snappy) and in OTLP/HTTP, which are the defaults of Promtail, Alloy, Vector, and every OpenTelemetry SDK. Only JSON was accepted.
+- Elasticsearch clients: `GET /`, `/{index}/_bulk`, and one entry per document in `_bulk` responses. Filebeat and Logstash need them to ship at all. Documents without a `stream` get the name of their index.
+- `Basic` and `ApiKey` credentials, whose password is compared with `--auth-token`, for clients that cannot send a bearer token.
+- Request bodies in `deflate` and `snappy`, and HTTP/2 without TLS.
+- Lines in JSON or logfmt pushed through the Loki API have their fields extracted, as `| json` and `| logfmt` do in Loki, so they can be queried.
+- OTLP: `span_id`, `event_name`, resource and scope attributes, and nested values as plain JSON.
 - `log0 serve --retention 30d` drops segments once all their rows are older than the given age. `log0 prune --older-than 30d` does it once.
 - Write-ahead log in `serve`: an ingestion request is acknowledged once its rows survive a crash, and they are recovered at the next start, exactly once. `--wal-sync always|os|off` trades durability for speed. Concurrent requests share an fsync.
 - `log0 ingest -` stores rows every `--flush-secs` (default 5), and on Ctrl-C or SIGTERM, so it can follow a live stream (`tail -F app.log | log0 ingest --db logs -`).
@@ -23,6 +29,9 @@ All notable changes to `log0` are documented in this file.
 - One unreadable segment no longer blocks the compaction of the others.
 
 ### Changed
+- Rows from the Loki API, OTLP, and `_bulk` that do not state a severity get one inferred from the line, as plain text always did.
+- A request with an unknown `Content-Encoding` is rejected instead of being stored as garbage.
+- Invalid UTF-8 in NDJSON and `_bulk` requests is replaced instead of failing the whole request.
 - `serve` answers 503, which shippers retry, when it cannot store rows (for example on a full disk). It used to answer 200 and drop them.
 - `serve` refuses to start on a database directory that another `serve` is using.
 - Memory used by ingestion requests in progress is bounded, and syslog datagrams are written in batches.
@@ -36,6 +45,7 @@ All notable changes to `log0` are documented in this file.
 ### Fixed: queries returning wrong results
 - Fields beyond the 256-column limit of a segment could not be filtered or aggregated. They are now also returned as normal fields rather than inside `extra_kv`.
 - Fields named `ts`, `stream`, or `severity` that cannot fill the envelope (for example a Loki label called `stream`) were returned in place of the envelope value that queries match. They are now named `ts_field`, `stream_field`, and `severity_field`.
+- `ts` values that are not a time, and `stream` or `severity` values that are not strings, were dropped. They are kept as `ts_field`, `stream_field`, and `severity_field`.
 - Rows without `msg` matched `msg~""` in some queries, and large integers were rounded in segments that also held fractional values of the same field.
 - Template pruning dropped matching rows when a `msg~` phrase spanned a variable token (`msg~"after 9 seconds"`) and for some `uri=~` regexes. Pruning is now checked by a differential test against a naive scan.
 - Fast paths assumed column types: `trace_id=`, `client_ip=`, `topk client_ip`, and `latency_ms>X status>=Y` failed or returned 0 when the inferred type differed (repeated IDs, `-` as IP, fractional latencies).
