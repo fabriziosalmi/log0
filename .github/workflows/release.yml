@@ -4,16 +4,43 @@ on:
   push:
     tags:
       - "v*"
+  # From the Actions page: builds everything, and with "publish" also releases the version in
+  # Cargo.toml, creating its tag. Nothing is published unless every platform builds.
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the release (from main)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 env:
   CARGO_TERM_COLOR: always
+  IMAGE: ghcr.io/fabriziosalmi/log0
+
+concurrency:
+  group: release-${{ github.ref }}
 
 jobs:
+  version:
+    name: Check version
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      publish: ${{ steps.version.outputs.publish }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - id: version
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PUBLISH: ${{ startsWith(github.ref, 'refs/tags/v') || inputs.publish == true }}
+        run: .github/scripts/release-version.sh >> "${GITHUB_OUTPUT}"
+
   build:
+    needs: version
     name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     strategy:
@@ -56,8 +83,9 @@ jobs:
 
       - name: Package tarball
         shell: bash
+        env:
+          TAG: ${{ needs.version.outputs.tag }}
         run: |
-          TAG="${GITHUB_REF_NAME:-dev}"
           BIN="target/${{ matrix.target }}/release/log0"
           ${{ matrix.strip_cmd }} "${BIN}"
           STAGE="log0-${TAG}-${{ matrix.target }}"
@@ -71,14 +99,58 @@ jobs:
           path: log0-*.tar.gz
           if-no-files-found: error
 
+  image:
+    name: Container image
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      TAG: ${{ needs.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          pattern: log0-*-linux-gnu
+          merge-multiple: true
+
+      - name: Prepare binaries
+        run: .github/scripts/image-context.sh dist image
+
+      - name: Test the image
+        run: |
+          docker build --tag log0:test image
+          .github/scripts/test-image.sh log0:test
+
+      - name: Publish the image
+        if: needs.version.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_USER: ${{ github.actor }}
+        run: |
+          echo "${GH_TOKEN}" | docker login ghcr.io --username "${GH_USER}" --password-stdin
+          tags=(--tag "${IMAGE}:${TAG#v}")
+          # Pre-releases such as v2.0.0-rc.1 must not become the default.
+          [[ "${TAG}" == *-* ]] || tags+=(--tag "${IMAGE}:latest")
+          docker buildx create --use
+          docker buildx build --platform linux/amd64,linux/arm64 --push \
+            --label "org.opencontainers.image.version=${TAG#v}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            "${tags[@]}" image
+
   release:
     name: Publish GitHub Release
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [version, build, image]
+    if: needs.version.outputs.publish == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
@@ -91,8 +163,18 @@ jobs:
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.version.outputs.tag }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" dist/* \
+          # The section of this version in the changelog.
+          awk -v v="## [${TAG#v}]" 'index($0, "## [") == 1 { on = index($0, v) == 1; next } on' \
+            CHANGELOG.md > notes.md
+          grep -q . notes.md
+          prerelease=()
+          [[ "${TAG}" != *-* ]] || prerelease=(--prerelease)
+          # Creates the tag if there is none.
+          gh release create "${TAG}" dist/* \
             --repo "${GITHUB_REPOSITORY}" \
-            --title "log0 ${GITHUB_REF_NAME}" \
-            --generate-notes
+            --target "${GITHUB_SHA}" \
+            --title "log0 ${TAG}" \
+            --notes-file notes.md \
+            "${prerelease[@]}"

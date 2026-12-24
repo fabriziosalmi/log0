@@ -25,6 +25,7 @@ Databases of version 1.0.0 work as they are. See "Changed" before you upgrade.
 - `log0 ingest -` stores rows every `--flush-secs` (default 5), and on Ctrl-C or SIGTERM, so it can follow a live stream (`tail -F app.log | log0 ingest --db logs -`).
 - Metrics `log0_wal_errors_total`, `log0_rejected_rows_total`, `log0_buffered_rows`, and `log0_segments_unreadable`.
 - Query language: `!=`, `!~`, `!=~`, `NOT`, `OR`, parentheses, `not in`, and `not contains`. A negated term is the exact complement, so rows without the field match it.
+- Container images for `amd64` and `arm64` at `ghcr.io/fabriziosalmi/log0`, which the Helm chart already referred to.
 - `extraEnv` in the Helm chart, and `/etc/log0/environment` for the systemd unit, for example for `LOG0_AUTH_TOKEN`.
 
 ### Fixed: segments lost, duplicated, or hidden
