@@ -47,6 +47,94 @@ pub fn put_varint_u64(mut v: u64, out: &mut Vec<u8>) {
     out.push(v as u8);
 }
 
+/// Top bit of each byte of a word: clear in the last byte of a varint.
+const VARINT_MORE: u64 = 0x8080_8080_8080_8080;
+
+fn word_at(buf: &[u8], pos: usize) -> Option<u64> {
+    let bytes = buf.get(pos..)?.first_chunk::<8>()?;
+    Some(u64::from_le_bytes(*bytes))
+}
+
+/// Joins the groups of 7 bits of a varint of up to 8 bytes.
+#[inline]
+fn join_varint(v: u64) -> u64 {
+    let v = (v & 0x007f_007f_007f_007f) | ((v & 0x7f00_7f00_7f00_7f00) >> 1);
+    let v = (v & 0x0000_3fff_0000_3fff) | ((v & 0x3fff_0000_3fff_0000) >> 2);
+    (v & 0x0fff_ffff) | ((v & 0x0fff_ffff_0000_0000) >> 4)
+}
+
+/// Calls `f` with the next `count` varints. Reads 8 bytes at a time: a branch for each byte is
+/// hard to predict when lengths vary.
+#[inline]
+fn for_each_varint(
+    buf: &[u8],
+    pos: &mut usize,
+    count: usize,
+    mut f: impl FnMut(u64),
+) -> Result<(), CodecError> {
+    let mut left = count;
+    while left > 0 {
+        let ends = word_at(buf, *pos).map(|word| (word, !word & VARINT_MORE));
+        match ends {
+            // Four varints of 2 bytes, as with HTTP status codes.
+            Some((word, 0x8000_8000_8000_8000)) if left >= 4 => {
+                for shift in [0, 16, 32, 48] {
+                    let v = word >> shift;
+                    f((v & 0x7f) | ((v >> 1) & 0x3f80));
+                }
+                *pos += 8;
+                left -= 4;
+            }
+            Some((mut word, mut ends)) if ends != 0 => {
+                let n = left.min(ends.count_ones() as usize);
+                for _ in 0..n {
+                    let bits = ends.trailing_zeros();
+                    f(join_varint(word & (u64::MAX >> (63 - bits))));
+                    // In two steps, because a shift by 64 is not valid.
+                    word = word >> bits >> 1;
+                    ends = ends >> bits >> 1;
+                    *pos += bits as usize / 8 + 1;
+                }
+                left -= n;
+            }
+            // Near the end of the buffer, or a varint of more than 8 bytes.
+            _ => {
+                f(get_varint_u64(buf, pos)?);
+                left -= 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Moves past `count` varints without decoding them.
+fn skip_varints(buf: &[u8], pos: &mut usize, mut count: usize) -> Result<(), CodecError> {
+    while count > 0 {
+        if let Some(word) = word_at(buf, *pos) {
+            let mut ends = !word & VARINT_MORE;
+            let n = ends.count_ones() as usize;
+            if n < count {
+                count -= n;
+                *pos += 8;
+                continue;
+            }
+            for _ in 1..count {
+                ends &= ends - 1;
+            }
+            *pos += ends.trailing_zeros() as usize / 8 + 1;
+            return Ok(());
+        }
+        let byte = buf.get(*pos);
+        *pos += 1;
+        match byte {
+            Some(b) if b & 0x80 == 0 => count -= 1,
+            Some(_) => {}
+            None => return Err(CodecError::Corrupt("unexpected EOF in varint")),
+        }
+    }
+    Ok(())
+}
+
 #[inline]
 pub fn get_varint_u64(buf: &[u8], pos: &mut usize) -> Result<u64, CodecError> {
     let mut out = 0u64;
@@ -173,13 +261,11 @@ pub fn decode_ts_dod(buf: &[u8], count: usize) -> Result<Vec<i64>, CodecError> {
     let mut prev_delta = zigzag_decode(get_varint_u64(buf, &mut pos)?);
     let mut prev = first.wrapping_add(prev_delta);
     out.push(prev);
-    for _ in 2..count {
-        let dod = zigzag_decode(get_varint_u64(buf, &mut pos)?);
-        let delta = prev_delta.wrapping_add(dod);
-        prev = prev.wrapping_add(delta);
+    for_each_varint(buf, &mut pos, count - 2, |dod| {
+        prev_delta = prev_delta.wrapping_add(zigzag_decode(dod));
+        prev = prev.wrapping_add(prev_delta);
         out.push(prev);
-        prev_delta = delta;
-    }
+    })?;
     Ok(out)
 }
 
@@ -308,15 +394,15 @@ pub fn encode_i64_col(values: &[Option<i64>]) -> Vec<u8> {
 
 pub fn decode_i64_col(buf: &[u8], count: usize) -> Result<Vec<Option<i64>>, CodecError> {
     let mut pos = 0;
-    let present = decode_null_bitmap(buf, count, &mut pos)?;
+    let present = read_null_bitmap_slice(buf, count, &mut pos)?;
     let mut out = Vec::with_capacity(count);
-    for p in present {
-        if p {
-            out.push(Some(zigzag_decode(get_varint_u64(buf, &mut pos)?)));
-        } else {
+    for_each_varint(buf, &mut pos, bitmap_popcount(present, count), |v| {
+        while !bitmap_get(present, out.len()) {
             out.push(None);
         }
-    }
+        out.push(Some(zigzag_decode(v)));
+    })?;
+    out.resize(count, None);
     Ok(out)
 }
 
@@ -949,12 +1035,19 @@ pub fn count_i64_pair_range(
 
     let mut cnt = 0u64;
     if st_present.is_none() && lat_present.is_none() {
-        for _ in 0..count {
-            let sv = zigzag_decode(get_varint_u64(st_buf, &mut st_pos)?);
-            let lv = zigzag_decode(get_varint_u64(lat_buf, &mut lat_pos)?);
-            if sv >= min_st && lv > min_lat {
-                cnt += 1;
-            }
+        // Without a branch, so that the cost does not depend on the data.
+        let mut rows = vec![0u32; count + 1];
+        let (mut row, mut n) = (0, 0);
+        for_each_varint(st_buf, &mut st_pos, count, |v| {
+            rows[n] = row;
+            n += usize::from(zigzag_decode(v) >= min_st);
+            row += 1;
+        })?;
+        let mut next = 0;
+        for &row in &rows[..n] {
+            skip_varints(lat_buf, &mut lat_pos, (row - next) as usize)?;
+            cnt += u64::from(zigzag_decode(get_varint_u64(lat_buf, &mut lat_pos)?) > min_lat);
+            next = row + 1;
         }
     } else {
         for row in 0..count {
@@ -1159,13 +1252,12 @@ pub fn count_dict_ip_eq(buf: &[u8], count: usize, target: IpAddr) -> Result<u64,
     Ok(cnt)
 }
 
-/// Zero-hash-per-row IP frequency aggregation: counts directly into a flat `Vec<u64>`
-/// indexed by `u16` dict ID, then merges only the distinct dictionary entries into `FxHashMap`.
-pub fn agg_dict_ip_counts_fx(
+/// Calls `f` with each distinct IP and its number of rows. Rows are counted by dictionary ID,
+/// without hashing.
+pub fn for_each_dict_ip_count(
     buf: &[u8],
     count: usize,
-    v4_map: &mut FxHashMap<u32, u64>,
-    v6_map: &mut FxHashMap<u128, u64>,
+    mut f: impl FnMut(IpAddr, u64),
 ) -> Result<(), CodecError> {
     let (_present, _nn, dict, width, id_bytes) = parse_dict_ip_header(buf, count)?;
     let mut local = vec![0u64; dict.len()];
@@ -1189,12 +1281,8 @@ pub fn agg_dict_ip_counts_fx(
         }
     }
     for (ip, cnt) in dict.into_iter().zip(local) {
-        if cnt == 0 {
-            continue;
-        }
-        match ip {
-            IpAddr::V4(v4) => *v4_map.entry(u32::from(v4)).or_insert(0) += cnt,
-            IpAddr::V6(v6) => *v6_map.entry(u128::from(v6)).or_insert(0) += cnt,
+        if cnt > 0 {
+            f(ip, cnt);
         }
     }
     Ok(())

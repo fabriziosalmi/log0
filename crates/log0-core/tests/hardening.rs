@@ -49,9 +49,7 @@ fn fuzz_binary_decoders_never_panic_on_malformed_input() {
         let _ = count_dict_ip_eq(&buf, count, ip_v4);
         let _ =
             count_dict_ip_cidr_with_ts(&buf, &buf, count, 0, i64::MAX, 0x0a18_0000, 0xffff_0000);
-        let mut dm4 = FxHashMap::default();
-        let mut dm6 = FxHashMap::default();
-        let _ = agg_dict_ip_counts_fx(&buf, count, &mut dm4, &mut dm6);
+        let _ = for_each_dict_ip_count(&buf, count, |_, _| {});
         let _ = decode_uuid_or_str_col(&buf, count);
         let _ = decode_dict_str_col(&buf, count);
         let _ = decode_raw_str_col(&buf, count);
@@ -287,4 +285,46 @@ fn regression_security_audit_confirmed_panics_and_overflows() {
     // Finding #15: topk overflow / zero bound
     assert!(parse_query("* | topk 0 client_ip").is_err());
     assert!(parse_query("* | topk 9999999999999999999 client_ip").is_err());
+}
+
+/// Integers of every length, including the longest ones, next to each other in any order.
+#[test]
+fn integer_columns_round_trip_and_filter_like_a_naive_scan() {
+    let mut rng = Lcg(7);
+    for case in 0..400 {
+        let count = (rng.next() >> 40) as usize % 200 + 1;
+        let max_bits = [1, 6, 7, 13, 14, 20, 35, 49, 56, 57, 64][case % 11];
+        let nulls = case % 3 == 1;
+        let mut column = || -> Vec<Option<i64>> {
+            let mut value = || {
+                let bits = (rng.next() >> 33) % max_bits + 1;
+                let null = nulls && (rng.next() >> 40).is_multiple_of(4);
+                let v = (rng.next() ^ (rng.next() >> 32)) >> (64 - bits);
+                (!null).then_some((v >> 1) as i64 ^ -((v & 1) as i64))
+            };
+            (0..count).map(|_| value()).collect()
+        };
+        let (a, b) = (column(), column());
+        let (raw_a, raw_b) = (encode_i64_col(&a), encode_i64_col(&b));
+        assert_eq!(decode_i64_col(&raw_a, count).unwrap(), a);
+
+        let ts: Vec<i64> = a.iter().map(|v| v.unwrap_or(i64::MIN)).collect();
+        let raw_ts = encode_ts_dod(&ts);
+        for n in [count, count / 2, count.min(1), 0] {
+            assert_eq!(decode_ts_dod(&raw_ts, n).unwrap(), ts[..n]);
+        }
+        for cut in 0..raw_a.len() {
+            assert!(decode_i64_col(&raw_a[..cut], count).is_err());
+        }
+
+        let pick = |col: &[Option<i64>]| col[count / 2].unwrap_or(0);
+        for (min_a, min_b) in [(pick(&a), pick(&b)), (i64::MIN, 0), (0, i64::MIN)] {
+            let rows = a.iter().zip(&b);
+            let expected = rows
+                .filter(|(a, b)| a.is_some_and(|a| a >= min_a) && b.is_some_and(|b| b > min_b))
+                .count() as u64;
+            let got = count_i64_pair_range(&raw_a, &raw_b, count, min_a, min_b).unwrap();
+            assert_eq!(got, expected);
+        }
+    }
 }

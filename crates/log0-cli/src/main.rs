@@ -22,6 +22,11 @@ use log0_core::{
     inspect_database, prune_before, ql::parse_duration_secs, time::parse_rfc3339_ns,
 };
 
+/// Ingestion makes many small allocations on several threads, and is about twice as fast as with
+/// the allocator of glibc.
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[derive(Parser)]
 #[command(
     name = "log0",

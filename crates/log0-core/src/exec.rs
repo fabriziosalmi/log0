@@ -24,7 +24,10 @@ use crate::ql::{
     CmpOp, GroupLabel, OutputStage, Predicate, QueryOutput, QueryPlan, Series, SeriesSpec,
     parse_ipv4_cidr,
 };
-use crate::query::{AtomicStats, Database, QueryOptions, QueryStats, RowOrder};
+use crate::query::{
+    AtomicStats, COUNT_PARTS, Database, QueryOptions, QueryStats, RowOrder, count_batch,
+    count_buckets, count_part,
+};
 use crate::segment::{BlockMeta, EXTRA_KV, SegmentError, SegmentReader};
 use crate::skip_index::{ZoneMap, hash_bytes_64};
 use crate::template::{
@@ -37,6 +40,18 @@ use crate::types::{
 
 /// Row indices within a block, in ascending order.
 type Selection = Vec<u32>;
+
+/// Like `Vec::retain`, without a branch on the result. For cheap tests, where a wrong prediction
+/// would cost more than the test.
+fn retain_rows(sel: &mut Selection, keep: impl Fn(u32) -> bool) {
+    let mut n = 0;
+    for i in 0..sel.len() {
+        let r = sel[i];
+        sel[n] = r;
+        n += usize::from(keep(r));
+    }
+    sel.truncate(n);
+}
 
 fn cmp_matches<T: PartialOrd>(op: &CmpOp, a: &T, b: &T) -> bool {
     match op {
@@ -83,9 +98,9 @@ impl Test<'_> {
             Test::Eq(v) => s == v.as_bytes(),
             Test::Contains(_, finder) => finder.find(s).is_some(),
             Test::Regex(re, _) => re.is_match(s),
-            Test::Cidr(net, mask) => utf8()
+            Test::Cidr(..) => utf8()
                 .and_then(|s| s.parse::<Ipv4Addr>().ok())
-                .is_some_and(|ip| u32::from(ip) & mask == *net),
+                .is_some_and(|ip| self.ip(ip.into())),
             // Columns whose type drifted within a segment are stored as text, so numeric
             // strings compare as numbers.
             Test::Num(op, int, float) => utf8()
@@ -94,6 +109,14 @@ impl Test<'_> {
                     as_int.or_else(|| s.parse().map(CellValue::Float64).ok())
                 })
                 .is_some_and(|n| Self::number(op, *int, *float, &n)),
+        }
+    }
+
+    fn ip(&self, ip: IpAddr) -> bool {
+        match (self, ip) {
+            (Test::Cidr(net, mask), IpAddr::V4(ip)) => u32::from(ip) & mask == *net,
+            (Test::Cidr(..), IpAddr::V6(_)) => false,
+            _ => self.text(ip.to_string().as_bytes()),
         }
     }
 
@@ -585,6 +608,10 @@ impl<'a> Block<'a> {
                             continue;
                         }
                         *code = Some(match &*col {
+                            Column::DictIp { values, codes } => {
+                                let text = || values[codes[r] as usize].to_string();
+                                *by_code.entry(codes[r]).or_insert_with(|| intern(text()))
+                            }
                             Column::Dict { values, codes } => {
                                 let text = || values[codes[r] as usize].to_lossless_string();
                                 *by_code.entry(codes[r]).or_insert_with(|| intern(text()))
@@ -607,7 +634,32 @@ impl<'a> Block<'a> {
     ) -> Result<Selection, SegmentError> {
         match col {
             Column::Null => sel.clear(),
+            Column::Int64(vals) => {
+                let int = |r: u32| vals[r as usize];
+                match test {
+                    Test::Num(CmpOp::Eq, Some(i), _) => {
+                        retain_rows(&mut sel, |r| int(r) == Some(*i));
+                    }
+                    Test::Num(CmpOp::Gt, Some(i), _) => {
+                        retain_rows(&mut sel, |r| int(r).is_some_and(|v| v > *i));
+                    }
+                    Test::Num(CmpOp::Gte, Some(i), _) => {
+                        retain_rows(&mut sel, |r| int(r).is_some_and(|v| v >= *i));
+                    }
+                    Test::Num(CmpOp::Lt, Some(i), _) => {
+                        retain_rows(&mut sel, |r| int(r).is_some_and(|v| v < *i));
+                    }
+                    Test::Num(CmpOp::Lte, Some(i), _) => {
+                        retain_rows(&mut sel, |r| int(r).is_some_and(|v| v <= *i));
+                    }
+                    _ => sel.retain(|&r| int(r).is_some_and(|v| test.cell(&CellValue::Int64(v)))),
+                }
+            }
             Column::Plain(vals) => sel.retain(|&r| test.cell(&vals[r as usize])),
+            Column::DictIp { values, codes } => {
+                let mut hit = memo_by_code(values.len(), |c| test.ip(values[c]));
+                sel.retain(|&r| hit(codes[r as usize]));
+            }
             Column::Dict { values, codes } => {
                 let mut hit = memo_by_code(values.len(), |c| test.cell(&values[c]));
                 sel.retain(|&r| hit(codes[r as usize]));
@@ -673,28 +725,44 @@ impl<'a> Block<'a> {
             }
             _ => match &*self.column(name)? {
                 Column::Null => {}
+                Column::DictIp { values, codes } => {
+                    by_code(values.len(), &mut rows().map(|r| codes[r]), &|c| {
+                        values[c].to_string()
+                    });
+                }
                 Column::Dict { values, codes } => {
                     by_code(values.len(), &mut rows().map(|r| codes[r]), &|c| {
                         values[c].to_lossless_string()
                     });
                 }
-                Column::Plain(vals) => {
+                Column::Int64(vals) => {
                     let mut ints: FxHashMap<i64, u64> = FxHashMap::default();
+                    for v in rows().filter_map(|r| vals[r]) {
+                        *ints.entry(v).or_default() += 1;
+                    }
+                    ints.into_iter().for_each(|(v, n)| f(&v.to_string(), n));
+                }
+                Column::Plain(vals) => {
                     for r in rows() {
                         match &vals[r] {
                             CellValue::Null => {}
-                            CellValue::Int64(v) => *ints.entry(*v).or_default() += 1,
                             CellValue::Str(s) => f(s, 1),
                             other => f(&other.to_lossless_string(), 1),
                         }
                     }
-                    ints.into_iter().for_each(|(v, n)| f(&v.to_string(), n));
                 }
                 Column::Templated(t) => {
-                    let mut buf = Vec::new();
+                    // Text is only rebuilt once for each distinct value.
+                    let params = t.params()?;
+                    let mut counts: FxHashMap<(u16, &[u8]), (usize, u64)> = FxHashMap::default();
                     for r in rows() {
+                        let key = (t.tids[r], params.encoded(r));
+                        counts.entry(key).or_insert((r, 0)).1 += 1;
+                    }
+                    let mut buf = Vec::new();
+                    for (r, n) in counts.into_values() {
                         if t.render(r, &mut buf)? {
-                            f(&String::from_utf8_lossy(&buf), 1);
+                            f(&String::from_utf8_lossy(&buf), n);
                         }
                     }
                 }
@@ -835,20 +903,60 @@ impl<'a> Execution<'a> {
     }
 
     fn top_k(&self, field: &str, k: usize) -> Result<Vec<(String, u64)>, SegmentError> {
-        let counts = self.aggregate(
-            |acc: &mut FxHashMap<String, u64>, block, sel| {
-                block.count_texts(field, sel, |text, n| {
-                    if let Some(total) = acc.get_mut(text) {
-                        *total += n;
-                    } else {
-                        acc.insert(text.to_string(), n);
-                    }
+        /// Texts, one after the other, each with its end and its number of rows.
+        #[derive(Default)]
+        struct Counts {
+            text: String,
+            ends: Vec<(usize, u64)>,
+        }
+        let mut sums: Vec<FxHashMap<String, u64>> = vec![FxHashMap::default(); COUNT_PARTS];
+        for blocks in self.blocks.chunks(count_batch()) {
+            let split: Vec<Vec<Counts>> = blocks
+                .par_iter()
+                .map(|&id| {
+                    let Some((block, sel)) = self.select(id)? else {
+                        return Ok(Vec::new());
+                    };
+                    let mut parts: Vec<Counts> = Vec::new();
+                    parts.resize_with(COUNT_PARTS, Counts::default);
+                    block.count_texts(field, &sel, |text, n| {
+                        let part = &mut parts[count_part(hash_bytes_64(text.as_bytes()))];
+                        part.text.push_str(text);
+                        part.ends.push((part.text.len(), n));
+                    })?;
+                    Ok(parts)
                 })
-            },
-            merge_counts,
-        )?;
-        let mut entries: Vec<(String, u64)> = counts.into_iter().collect();
-        entries.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                .collect::<Result<_, SegmentError>>()?;
+            sums.par_iter_mut().enumerate().for_each(|(p, sums)| {
+                for part in split.iter().filter_map(|parts| parts.get(p)) {
+                    let mut start = 0;
+                    for &(end, n) in &part.ends {
+                        let text = &part.text[start..end];
+                        start = end;
+                        if let Some(total) = sums.get_mut(text) {
+                            *total += n;
+                        } else {
+                            sums.insert(text.to_string(), n);
+                        }
+                    }
+                }
+            });
+        }
+        let by_count =
+            |a: &(String, u64), b: &(String, u64)| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0));
+        let tops: Vec<Vec<(String, u64)>> = sums
+            .into_par_iter()
+            .map(|sums| {
+                let mut top: Vec<(String, u64)> = sums.into_iter().collect();
+                if k > 0 && k < top.len() {
+                    top.select_nth_unstable_by(k - 1, by_count);
+                }
+                top.truncate(k);
+                top
+            })
+            .collect();
+        let mut entries: Vec<(String, u64)> = tops.into_iter().flatten().collect();
+        entries.sort_unstable_by(by_count);
         entries.truncate(k);
         Ok(entries)
     }
@@ -864,10 +972,8 @@ impl<'a> Execution<'a> {
         self.aggregate(
             |acc: &mut BTreeMap<i64, u64>, block, sel| {
                 let ts = block.ts()?;
-                for &r in sel {
-                    let bucket = ts[r as usize].div_euclid(bucket_ns) * bucket_secs;
-                    *acc.entry(bucket).or_default() += 1;
-                }
+                let ts = sel.iter().map(|&r| ts[r as usize]);
+                count_buckets(ts, bucket_secs, bucket_ns, acc);
                 Ok(())
             },
             |mut a, b| {
@@ -1083,14 +1189,6 @@ impl<'a> Execution<'a> {
         }
         Ok(out)
     }
-}
-
-fn merge_counts(a: FxHashMap<String, u64>, b: FxHashMap<String, u64>) -> FxHashMap<String, u64> {
-    let (mut big, small) = if a.len() >= b.len() { (a, b) } else { (b, a) };
-    for (k, n) in small {
-        *big.entry(k).or_default() += n;
-    }
-    big
 }
 
 /// See `Database::estimate`.

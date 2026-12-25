@@ -4,6 +4,7 @@
 //! One decoded column of one block, kept as close as possible to its encoding.
 
 use std::cell::OnceCell;
+use std::net::IpAddr;
 
 use crate::encoding::{
     NULL_CODE, decode_bool_col, decode_dict_ip_codes, decode_dict_str_codes, decode_f64_col,
@@ -34,7 +35,13 @@ impl ChunkReader<'_> {
 pub enum Column<'a> {
     /// Null in every row.
     Null,
+    Int64(Vec<Option<i64>>),
     Plain(Vec<CellValue>),
+    DictIp {
+        values: Vec<IpAddr>,
+        /// Index into `values`, or `NULL_CODE`.
+        codes: Vec<u32>,
+    },
     Dict {
         values: Vec<CellValue>,
         /// Index into `values`, or `NULL_CODE`.
@@ -53,7 +60,7 @@ pub struct Templated<'a> {
 }
 
 impl Templated<'_> {
-    fn params(&self) -> Result<&TemplateParams, SegmentError> {
+    pub fn params(&self) -> Result<&TemplateParams, SegmentError> {
         if let Some(p) = self.params.get() {
             return Ok(p);
         }
@@ -90,7 +97,7 @@ impl<'a> Column<'a> {
         };
         let raw = reader.read(cref)?;
         Ok(match seg.manifest.columns[c_idx].col_type {
-            ColumnType::Int64 => Column::Plain(cells(decode_i64_col(&raw, n)?, CellValue::Int64)),
+            ColumnType::Int64 => Column::Int64(decode_i64_col(&raw, n)?),
             ColumnType::Float64 => {
                 Column::Plain(cells(decode_f64_col(&raw, n)?, CellValue::Float64))
             }
@@ -105,12 +112,8 @@ impl<'a> Column<'a> {
                 Column::Plain(cells(decode_raw_str_col(&raw, n)?, CellValue::Str))
             }
             ColumnType::DictIpAddr => {
-                let (dict, codes) = decode_dict_ip_codes(&raw, n)?;
-                let values = dict
-                    .into_iter()
-                    .map(|ip| CellValue::Str(ip.to_string()))
-                    .collect();
-                Column::Dict { values, codes }
+                let (values, codes) = decode_dict_ip_codes(&raw, n)?;
+                Column::DictIp { values, codes }
             }
             ColumnType::DictString => {
                 let (dict, codes) = decode_dict_str_codes(&raw, n)?;
@@ -164,8 +167,9 @@ impl<'a> Column<'a> {
     pub fn is_null(&self, row: usize) -> Result<bool, SegmentError> {
         Ok(match self {
             Column::Null => true,
+            Column::Int64(vals) => vals[row].is_none(),
             Column::Plain(vals) => vals[row] == CellValue::Null,
-            Column::Dict { codes, .. } => codes[row] == NULL_CODE,
+            Column::Dict { codes, .. } | Column::DictIp { codes, .. } => codes[row] == NULL_CODE,
             // Only rows outside any template can be null.
             Column::Templated(t) => t.tids[row] == RAW_FALLBACK_TID && t.params()?.is_null(row),
         })
@@ -187,7 +191,11 @@ impl<'a> Column<'a> {
     pub fn cell(&self, row: usize) -> Result<CellValue, SegmentError> {
         Ok(match self {
             Column::Null => CellValue::Null,
+            Column::Int64(vals) => vals[row].map_or(CellValue::Null, CellValue::Int64),
             Column::Plain(vals) => vals[row].clone(),
+            Column::DictIp { values, codes } => values
+                .get(codes[row] as usize)
+                .map_or(CellValue::Null, |ip| CellValue::Str(ip.to_string())),
             Column::Dict { values, codes } => values
                 .get(codes[row] as usize)
                 .cloned()

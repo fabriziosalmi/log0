@@ -14,9 +14,9 @@ use regex::bytes::Regex as BytesRegex;
 use rustc_hash::FxHashMap;
 
 use crate::encoding::{
-    agg_dict_ip_counts_fx, agg_ip_counts_fx, count_dict_ip_cidr_with_ts, count_dict_ip_eq,
-    count_i64_pair_range, count_ip_cidr_with_ts, count_ip_eq, count_uuid_or_str_eq, decode_i64_col,
-    decode_null_bitmap, decode_rle_u8, decode_rle_u32, decode_ts_dod, get_varint_u64,
+    agg_ip_counts_fx, count_dict_ip_cidr_with_ts, count_dict_ip_eq, count_i64_pair_range,
+    count_ip_cidr_with_ts, count_ip_eq, count_uuid_or_str_eq, decode_i64_col, decode_null_bitmap,
+    decode_rle_u8, decode_rle_u32, decode_ts_dod, for_each_dict_ip_count, get_varint_u64,
 };
 use crate::exec::LINE_FIELD;
 use crate::segment::{ChunkRef, EXTRA_KV, SegmentError, SegmentReader, manifest_modified};
@@ -88,6 +88,52 @@ impl AtomicStats {
             bytes_read: self.bytes_read.load(Ordering::Relaxed),
         }
     }
+}
+
+/// Adds each timestamp to its time bucket, keyed by the bucket start in seconds. Nearby rows
+/// mostly share a bucket, so that it is looked up only when it changes.
+pub(crate) fn count_buckets(
+    ts: impl Iterator<Item = i64>,
+    bucket_secs: i64,
+    bucket_ns: i64,
+    counts: &mut BTreeMap<i64, u64>,
+) {
+    let (mut bucket, mut first, mut last, mut n) = (0, 0, 0, 0);
+    for ts in ts {
+        if n == 0 || ts < first || ts > last {
+            if n > 0 {
+                *counts.entry(bucket * bucket_secs).or_default() += n;
+            }
+            bucket = ts.div_euclid(bucket_ns);
+            let offset = ts.rem_euclid(bucket_ns);
+            first = ts.saturating_sub(offset);
+            last = ts.saturating_add(bucket_ns - 1 - offset);
+            n = 0;
+        }
+        n += 1;
+    }
+    if n > 0 {
+        *counts.entry(bucket * bucket_secs).or_default() += n;
+    }
+}
+
+/// `topk` counts are split by hash into this many parts, each summed by one thread. No map has to
+/// be merged with another, and each one fits better in the CPU cache.
+pub(crate) const COUNT_PARTS: usize = 32;
+
+pub(crate) fn count_part(hash: u64) -> usize {
+    (hash.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 59) as usize
+}
+
+/// Blocks counted before their counts are summed, which bounds the memory they take.
+pub(crate) fn count_batch() -> usize {
+    8 * rayon::current_num_threads()
+}
+
+/// Sorts by count and keeps the first `k` entries, and those with the same count as the last one.
+fn truncate_to_top<T>(entries: &mut Vec<(T, u64)>, k: usize) {
+    entries.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
+    truncate_keeping_ties(entries, k);
 }
 
 /// Truncates a list sorted by descending count to `k` entries plus any tied with the last one,
@@ -748,85 +794,92 @@ impl Database {
         Ok((total, stats.snapshot()))
     }
 
-    /// Q8: High-cardinality `topk(k)` on `client_ip` using zero-string native `u32`/`u128` hash maps.
+    fn all_blocks(&self) -> Vec<(&SegmentReader, usize)> {
+        self.segments
+            .iter()
+            .flat_map(|seg| (0..seg.manifest.blocks.len()).map(move |b| (seg.as_ref(), b)))
+            .collect()
+    }
+
+    /// Q8: High-cardinality `topk(k)` on `client_ip`, on native `u32`/`u128` keys.
     pub fn query_q8_topk_ip(
         &self,
         k: usize,
     ) -> Result<(Vec<(String, u64)>, QueryStats), SegmentError> {
+        #[derive(Clone, Default)]
+        struct Part {
+            v4: Vec<(u32, u64)>,
+            v6: Vec<(u128, u64)>,
+        }
         let stats = AtomicStats::default();
+        let count_block = |&(seg, b_idx): &(&SegmentReader, usize)| {
+            stats.blocks_total.fetch_add(1, Ordering::Relaxed);
+            let blk = &seg.manifest.blocks[b_idx];
+            let Some(&c_idx) = seg.col_index.get("client_ip") else {
+                return Ok(Vec::new());
+            };
+            let Some(cref) = blk.col_chunks[c_idx].as_ref() else {
+                return Ok(Vec::new());
+            };
+            stats.blocks_scanned.fetch_add(1, Ordering::Relaxed);
+            let raw = Self::read_chunk_tracked(seg, cref, &stats)?;
+            let mut parts = vec![Part::default(); COUNT_PARTS];
+            let mut add = |ip: IpAddr, n: u64| match ip {
+                IpAddr::V4(ip) => {
+                    let ip = u32::from(ip);
+                    parts[count_part(ip.into())].v4.push((ip, n));
+                }
+                IpAddr::V6(ip) => {
+                    let ip = u128::from(ip);
+                    let part = count_part((ip >> 64) as u64 ^ ip as u64);
+                    parts[part].v6.push((ip, n));
+                }
+            };
+            if seg.manifest.columns[c_idx].col_type == ColumnType::DictIpAddr {
+                for_each_dict_ip_count(&raw, blk.row_count, add)?;
+            } else {
+                let (mut v4, mut v6) = (FxHashMap::default(), FxHashMap::default());
+                agg_ip_counts_fx(&raw, blk.row_count, &mut v4, &mut v6)?;
+                v4.into_iter()
+                    .for_each(|(ip, n)| add(Ipv4Addr::from(ip).into(), n));
+                v6.into_iter()
+                    .for_each(|(ip, n)| add(Ipv6Addr::from(ip).into(), n));
+            }
+            Ok(parts)
+        };
 
-        let (merged_v4, merged_v6): (FxHashMap<u32, u64>, FxHashMap<u128, u64>) = self
-            .segments
-            .par_iter()
-            .flat_map(|seg| {
-                let c_idx = seg.col_index.get("client_ip").copied();
-                (0..seg.manifest.blocks.len())
-                    .into_par_iter()
-                    .map(move |b_idx| (seg, c_idx, b_idx))
-            })
-            .try_fold(
-                || {
-                    (
-                        FxHashMap::with_capacity_and_hasher(16_384, Default::default()),
-                        FxHashMap::with_capacity_and_hasher(2048, Default::default()),
-                    )
-                },
-                |(mut v4_map, mut v6_map), (seg, c_idx_opt, b_idx)| -> Result<_, SegmentError> {
-                    stats.blocks_total.fetch_add(1, Ordering::Relaxed);
-                    let Some(c_idx) = c_idx_opt else {
-                        return Ok((v4_map, v6_map));
-                    };
-                    let blk = &seg.manifest.blocks[b_idx];
-                    let Some(cref) = blk.col_chunks[c_idx].as_ref() else {
-                        return Ok((v4_map, v6_map));
-                    };
-                    stats.blocks_scanned.fetch_add(1, Ordering::Relaxed);
-                    let raw = Self::read_chunk_tracked(seg, cref, &stats)?;
-                    if seg.manifest.columns[c_idx].col_type == ColumnType::DictIpAddr {
-                        agg_dict_ip_counts_fx(&raw, blk.row_count, &mut v4_map, &mut v6_map)?;
-                    } else {
-                        agg_ip_counts_fx(&raw, blk.row_count, &mut v4_map, &mut v6_map)?;
+        type Sums = (FxHashMap<u32, u64>, FxHashMap<u128, u64>);
+        let mut sums: Vec<Sums> = vec![Sums::default(); COUNT_PARTS];
+        for blocks in self.all_blocks().chunks(count_batch()) {
+            let split: Vec<Vec<Part>> = blocks
+                .par_iter()
+                .map(count_block)
+                .collect::<Result<_, SegmentError>>()?;
+            sums.par_iter_mut().enumerate().for_each(|(p, (v4, v6))| {
+                for part in split.iter().filter_map(|parts| parts.get(p)) {
+                    for &(ip, n) in &part.v4 {
+                        *v4.entry(ip).or_default() += n;
                     }
-                    Ok((v4_map, v6_map))
-                },
-            )
-            .try_reduce(
-                || (FxHashMap::default(), FxHashMap::default()),
-                |(mut a4, mut a6), (b4, b6)| {
-                    if b4.len() > a4.len() {
-                        let mut big = b4;
-                        for (ip, cnt) in a4 {
-                            *big.entry(ip).or_insert(0) += cnt;
-                        }
-                        a4 = big;
-                    } else {
-                        for (ip, cnt) in b4 {
-                            *a4.entry(ip).or_insert(0) += cnt;
-                        }
+                    for &(ip, n) in &part.v6 {
+                        *v6.entry(ip).or_default() += n;
                     }
-                    if b6.len() > a6.len() {
-                        let mut big = b6;
-                        for (ip, cnt) in a6 {
-                            *big.entry(ip).or_insert(0) += cnt;
-                        }
-                        a6 = big;
-                    } else {
-                        for (ip, cnt) in b6 {
-                            *a6.entry(ip).or_insert(0) += cnt;
-                        }
-                    }
-                    Ok((a4, a6))
-                },
-            )?;
-
+                }
+            });
+        }
+        fn top<K>(sums: FxHashMap<K, u64>, k: usize) -> Vec<(K, u64)> {
+            let mut top = sums.into_iter().collect();
+            truncate_to_top(&mut top, k);
+            top
+        }
+        let tops: Vec<_> = sums
+            .into_par_iter()
+            .map(|(v4, v6)| (top(v4, k), top(v6, k)))
+            .collect();
+        let (v4, v6): (Vec<_>, Vec<_>) = tops.into_iter().unzip();
+        let (mut v4_top, mut v6_top) = (v4.concat(), v6.concat());
         // Only materialize String for the top candidates!
-        let mut v4_top: Vec<(u32, u64)> = merged_v4.into_iter().collect();
-        v4_top.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
-        truncate_keeping_ties(&mut v4_top, k);
-
-        let mut v6_top: Vec<(u128, u64)> = merged_v6.into_iter().collect();
-        v6_top.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
-        truncate_keeping_ties(&mut v6_top, k);
+        truncate_to_top(&mut v4_top, k);
+        truncate_to_top(&mut v6_top, k);
 
         let mut combined: Vec<(String, u64)> = Vec::with_capacity(v4_top.len() + v6_top.len());
         for (ip, cnt) in v4_top {
@@ -862,48 +915,46 @@ impl Database {
         }
         let stats = AtomicStats::default();
 
-        let partial: Result<Vec<BTreeMap<i64, u64>>, SegmentError> = self
-            .segments
-            .par_iter()
-            .map(|seg| -> Result<BTreeMap<i64, u64>, SegmentError> {
+        let partial: Vec<BTreeMap<i64, u64>> = self
+            .all_blocks()
+            .into_par_iter()
+            .map(|(seg, b_idx)| -> Result<BTreeMap<i64, u64>, SegmentError> {
+                stats.blocks_total.fetch_add(1, Ordering::Relaxed);
+                let blk = &seg.manifest.blocks[b_idx];
+                let mut counts = BTreeMap::new();
                 let Some(&target_sid) = seg.stream_index.get(stream) else {
-                    stats
-                        .blocks_total
-                        .fetch_add(seg.manifest.blocks.len() as u64, Ordering::Relaxed);
-                    return Ok(BTreeMap::new());
+                    return Ok(counts);
                 };
-                let mut seg_map: BTreeMap<i64, u64> = BTreeMap::new();
-                for blk in &seg.manifest.blocks {
-                    stats.blocks_total.fetch_add(1, Ordering::Relaxed);
-                    if opts.enable_zone_maps && !blk.stream_ids_present.contains(&target_sid) {
-                        continue;
-                    }
-                    stats.blocks_scanned.fetch_add(1, Ordering::Relaxed);
-                    let sid_raw = Self::read_chunk_tracked(seg, &blk.stream_chunk, &stats)?;
-                    let sids = decode_rle_u32(&sid_raw, blk.row_count)?;
-                    let sev_raw = Self::read_chunk_tracked(seg, &blk.severity_chunk, &stats)?;
-                    let sevs = decode_rle_u8(&sev_raw, blk.row_count)?;
-                    let ts_raw = Self::read_chunk_tracked(seg, &blk.ts_chunk, &stats)?;
-                    let ts = decode_ts_dod(&ts_raw, blk.row_count)?;
-
-                    for i in 0..blk.row_count {
-                        if sids[i] == target_sid && sevs[i] == target_sev {
-                            let b_sec = (ts[i].div_euclid(bucket_ns)) * bucket_secs;
-                            *seg_map.entry(b_sec).or_insert(0) += 1;
-                        }
-                    }
+                if opts.enable_zone_maps && !blk.stream_ids_present.contains(&target_sid) {
+                    return Ok(counts);
                 }
-                Ok(seg_map)
+                stats.blocks_scanned.fetch_add(1, Ordering::Relaxed);
+                let sid_raw = Self::read_chunk_tracked(seg, &blk.stream_chunk, &stats)?;
+                let sids = decode_rle_u32(&sid_raw, blk.row_count)?;
+                let sev_raw = Self::read_chunk_tracked(seg, &blk.severity_chunk, &stats)?;
+                let sevs = decode_rle_u8(&sev_raw, blk.row_count)?;
+                // Rows are sorted by stream: those after the last one of this stream do not matter.
+                let end = sids.iter().rposition(|&sid| sid == target_sid);
+                let end = end.map_or(0, |last| last + 1);
+                let ts_raw = Self::read_chunk_tracked(seg, &blk.ts_chunk, &stats)?;
+                let ts = decode_ts_dod(&ts_raw, end)?;
+                let rows = sids.iter().zip(&sevs).zip(&ts);
+                count_buckets(
+                    rows.filter(|((sid, sev), _)| **sid == target_sid && **sev == target_sev)
+                        .map(|(_, &ts)| ts),
+                    bucket_secs,
+                    bucket_ns,
+                    &mut counts,
+                );
+                Ok(counts)
             })
-            .collect();
+            .collect::<Result<_, _>>()?;
 
         let mut merged: BTreeMap<i64, u64> = BTreeMap::new();
         let mut total = 0u64;
-        for m in partial? {
-            for (b, c) in m {
-                *merged.entry(b).or_insert(0) += c;
-                total += c;
-            }
+        for (b, c) in partial.into_iter().flatten() {
+            *merged.entry(b).or_insert(0) += c;
+            total += c;
         }
         Ok((total, merged, stats.snapshot()))
     }
@@ -1050,5 +1101,38 @@ impl Database {
             .try_reduce(|| 0u64, |a, b| Ok(a + b))?;
 
         Ok((total, stats.snapshot()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn buckets_match_a_division_per_row() {
+        let ts = [
+            i64::MIN,
+            i64::MIN + 1,
+            -300_000_000_001,
+            -300_000_000_000,
+            -1,
+            0,
+            1,
+            299_999_999_999,
+            300_000_000_000,
+            5,
+            i64::MAX - 1,
+            i64::MAX,
+        ];
+        for secs in [1, 300, 86_400, i64::MAX / 1_000_000_000] {
+            let ns = secs * 1_000_000_000;
+            let mut expected = BTreeMap::new();
+            for t in ts {
+                *expected.entry(t.div_euclid(ns) * secs).or_insert(0) += 1;
+            }
+            let mut counts = BTreeMap::new();
+            count_buckets(ts.into_iter(), secs, ns, &mut counts);
+            assert_eq!(counts, expected);
+        }
     }
 }

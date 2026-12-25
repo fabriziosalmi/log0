@@ -147,6 +147,8 @@ pub struct SegmentBuilder {
     streams: Vec<String>,
 
     col_map: HashMap<String, usize>,
+    /// Column of each field of the last row. Most rows have the same fields in the same order.
+    last_cols: Vec<usize>,
     col_names: Vec<String>,
     col_values: Vec<Vec<CellValue>>,
     extra_kv_col: Option<usize>,
@@ -180,6 +182,7 @@ impl SegmentBuilder {
             stream_map: HashMap::with_capacity(64),
             streams: Vec::with_capacity(64),
             col_map: HashMap::with_capacity(32),
+            last_cols: Vec::with_capacity(32),
             col_names: Vec::with_capacity(32),
             col_values: Vec::with_capacity(32),
             extra_kv_col: None,
@@ -213,8 +216,24 @@ impl SegmentBuilder {
         id
     }
 
-    fn intern_col(&mut self, name: &str, row_idx: usize) -> Option<usize> {
-        if let Some(&idx) = self.col_map.get(name) {
+    /// Column of the field at `pos` in a row.
+    fn find_col(&mut self, name: &str, pos: usize) -> Option<usize> {
+        if let Some(&idx) = self.last_cols.get(pos)
+            && self.col_names[idx] == name
+        {
+            return Some(idx);
+        }
+        let idx = *self.col_map.get(name)?;
+        if pos < self.last_cols.len() {
+            self.last_cols[pos] = idx;
+        } else if pos == self.last_cols.len() {
+            self.last_cols.push(idx);
+        }
+        Some(idx)
+    }
+
+    fn intern_col(&mut self, name: &str, pos: usize, row_idx: usize) -> Option<usize> {
+        if let Some(idx) = self.find_col(name, pos) {
             return Some(idx);
         }
         if self.col_names.len() >= self.max_columns {
@@ -248,12 +267,12 @@ impl SegmentBuilder {
         }
 
         let mut overflow: Option<serde_json::Map<String, serde_json::Value>> = None;
-        for (name, val) in fields {
+        for (pos, (name, val)) in fields.into_iter().enumerate() {
             if matches!(val, CellValue::Null) && !self.col_map.contains_key(&name) {
                 continue;
             }
             self.text_bytes += val.text_len();
-            if let Some(cidx) = self.intern_col(&name, row_idx) {
+            if let Some(cidx) = self.intern_col(&name, pos, row_idx) {
                 if self.col_values[cidx].len() == row_idx {
                     self.col_values[cidx].push(val);
                 } else {
@@ -304,6 +323,16 @@ impl SegmentBuilder {
         let mut distinct: HashSet<&str> = HashSet::new();
         let mut distinct_overflow = false;
         const DICT_CAP: usize = 4096;
+        let is_text = matches!(name, "msg" | "_msg" | "message" | "uri" | "path" | "url");
+        // Then the values do not matter, unless other types are mixed in.
+        if is_text
+            && values
+                .iter()
+                .all(|v| matches!(v, CellValue::Str(_) | CellValue::Null))
+            && values.iter().any(|v| matches!(v, CellValue::Str(_)))
+        {
+            return ColumnType::TemplatedMsg;
+        }
 
         for v in values {
             match v {
@@ -345,9 +374,6 @@ impl SegmentBuilder {
             return ColumnType::Bool;
         }
         if saw_str && !saw_int && !saw_float && !saw_bool {
-            if matches!(name, "msg" | "_msg" | "message" | "uri" | "path" | "url") {
-                return ColumnType::TemplatedMsg;
-            }
             if all_ip && total_str > 0 {
                 return ColumnType::DictIpAddr;
             }
