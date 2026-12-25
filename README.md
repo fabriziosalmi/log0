@@ -6,7 +6,7 @@
 
 It drops straight into your existing tools: **Grafana**, **OpenObserve**, **Vector**, **Fluent Bit**, **OpenTelemetry**, **Caddy**, **Nginx**, **Syslog**, **S3 / Garage**, and **AI agents via MCP**.
 
-![Disk space and response time of log0 1.1.0, VictoriaLogs, ClickHouse, and OpenSearch](bench/log0-1.1.0-comparison.svg)
+![Ingestion speed, disk space, and response time of log0 1.2.0, VictoriaLogs, ClickHouse, and OpenSearch](bench/log0-1.2.0-comparison.svg)
 
 ---
 
@@ -117,7 +117,7 @@ Download the latest release tarball and `SHA256SUMS.txt` from [GitHub Releases](
 ### Docker (Distroless, Non-Root, ~55 MB)
 
 ```bash
-docker run --rm -p 9420:9420 -p 5514:5514/udp -v log0-data:/data ghcr.io/fabriziosalmi/log0:1.1.0
+docker run --rm -p 9420:9420 -p 5514:5514/udp -v log0-data:/data ghcr.io/fabriziosalmi/log0:1.2.0
 ```
 
 The image holds the binaries of the release, for `amd64` and `arm64`. To build it from source, use `docker build -t log0:local .`
@@ -169,15 +169,16 @@ In end-to-end tests against Garage S3 (1M rows), `log0 archive` freed **93.6% of
 
 ## Benchmarks
 
-### log0 1.1.0 Against Other Engines (1,000,000 Rows, 4-Core Linux VM)
+### log0 1.2.0 Against Other Engines (1,000,000 Rows, 4-Core Linux VM)
 
-Each engine ran alone in Docker with the same limits, and was used over HTTP by the same client. Every answer was checked. Method and all queries: [bench/RESULTS_1.1.0.md](bench/RESULTS_1.1.0.md).
+Each engine ran alone in Docker with the same limits, and was used over HTTP by the same client. Every answer was checked. Method and all queries: [bench/RESULTS_1.2.0.md](bench/RESULTS_1.2.0.md).
 
-| | log0 1.1.0 | VictoriaLogs 1.56.0 | ClickHouse 26.12.6 | OpenSearch 3.10.1 |
+| | log0 1.2.0 | VictoriaLogs 1.56.0 | ClickHouse 26.12.6 | OpenSearch 3.10.1 |
 | :--- | :---: | :---: | :---: | :---: |
-| Ingest (rows/s) | 139k | 174k | **250k** | 24k |
-| On disk (bytes/row) | **38.9** | 61.7 | 73.6 | 275.1 |
-| Mean of Q1-Q10 | **2.9 ms** | 18.7 ms | 9.4 ms | 4.5 ms |
+| Ingest (rows/s) | **404k** | 178k | 264k | 25k |
+| On disk (bytes/row) | **38.8** | 61.7 | 73.6 | 275.0 |
+| Peak memory (MiB) | 586 | **366** | 393 | 2136 |
+| Mean of Q1-Q10 | **2.3 ms** | 18.6 ms | 9.0 ms | 5.0 ms |
 
 By default, `log0` and OpenSearch sync each request to disk before they confirm it. ClickHouse and VictoriaLogs do not.
 
