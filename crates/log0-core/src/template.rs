@@ -585,6 +585,15 @@ impl TemplateParams {
         true
     }
 
+    /// Encoded parameters of `row`. Rows with the same template and bytes have the same text.
+    pub fn encoded(&self, row: usize) -> &[u8] {
+        let end = self
+            .starts
+            .get(row + 1)
+            .map_or(self.buf.len(), |&e| e as usize);
+        &self.buf[self.starts[row] as usize..end]
+    }
+
     pub fn is_null(&self, row: usize) -> bool {
         self.buf[self.starts[row] as usize] == 0
     }

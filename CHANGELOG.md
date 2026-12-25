@@ -4,6 +4,13 @@ All notable changes to `log0` are documented in this file.
 
 ## [Unreleased]
 
+Databases of versions 1.0.0 and 1.1.0 work as they are, and so does the write-ahead log that a crash of 1.1.0 leaves behind. The opposite does not hold: if you go back to 1.1.0, stop the server cleanly first. Otherwise 1.1.0 sets the new log aside as damaged, without deleting it.
+
+### Changed
+- Ingestion over HTTP is about three times as fast: 366-441k rows/s instead of 128-142k in the comparison of `bench/run_baselines.py`, on 4 cores with an fsync per request. Segments are written in the background while the next one fills, so requests no longer wait up to a second for them. The write-ahead log is compressed by several threads, and the memory allocator is mimalloc.
+- `serve` uses about 20% more memory at its peak during ingestion (590 MiB instead of 490 in the same comparison), because two buffers can be in memory. Buffers over 256 MiB are still written one at a time.
+- Queries are faster, above all `topk` on text (`* | topk 10 uri` over a million rows: 44 ms instead of 157), `topk client_ip` with a filter (5 ms instead of 17), and filters on integers (25-35% less time).
+
 ## [1.1.0] - 2026-12-24
 
 Databases of version 1.0.0 work as they are. See "Changed" before you upgrade.

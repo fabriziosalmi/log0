@@ -8,13 +8,18 @@
 //! file whose id is in a manifest is therefore already stored, and is not replayed after a crash.
 //!
 //! A file is a magic number followed by frames of
-//! `[u32 length][u32 CRC-32 of the payload][u32 CRC-32 of these 8 bytes][LZ4 payload]`.
+//! `[u32 length][u32 CRC-32 of the payload][u32 CRC-32 of these 8 bytes][payload]`.
 //! Without the second checksum, a damaged length would look like a write cut short by a crash.
+//!
+//! The payload is a sequence of `[u32 length][LZ4 block]`, so that several threads can compress
+//! it. Files of version 1.1.0, with another magic number, have a single block without length.
 
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
+
+use rayon::prelude::*;
 
 use crate::fast_json::{MAX_ROW_BYTES, ParsedRow};
 use crate::ingest::IngestConfig;
@@ -22,7 +27,8 @@ use crate::segment::{SegmentError, SegmentManifest};
 use crate::store::{MaintenanceLock, list_segment_dirs, sync_dir, unique_dir, write_segment};
 use crate::types::CellValue;
 
-const MAGIC: &[u8; 8] = b"l0wal\x01\r\n";
+const MAGIC: &[u8; 8] = b"l0wal\x02\r\n";
+const MAGIC_1_1_0: &[u8; 8] = b"l0wal\x01\r\n";
 const FRAME_HEADER: usize = 12;
 
 /// When an append is considered done.
@@ -50,7 +56,7 @@ pub(crate) fn exists(db_dir: &Path, id: &str) -> bool {
 }
 
 /// Deletes the log `id`, whose rows are no longer needed.
-pub(crate) fn forget(db_dir: &Path, id: &str) -> io::Result<()> {
+pub fn forget(db_dir: &Path, id: &str) -> io::Result<()> {
     match fs::remove_file(wal_path(db_dir, id)) {
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
         res => res,
@@ -59,6 +65,26 @@ pub(crate) fn forget(db_dir: &Path, id: &str) -> io::Result<()> {
 
 /// Encodes rows as one frame. A frame is replayed entirely or not at all.
 pub fn encode_frame(rows: &[ParsedRow]) -> Vec<u8> {
+    const BLOCK_ROWS: usize = 1024;
+    let blocks: Vec<Vec<u8>> = match rows.len() > BLOCK_ROWS {
+        true => rows.par_chunks(BLOCK_ROWS).map(encode_block).collect(),
+        false => vec![encode_block(rows)],
+    };
+    let mut frame = vec![0; FRAME_HEADER];
+    frame.reserve_exact(blocks.iter().map(|b| 4 + b.len()).sum());
+    for block in blocks {
+        frame.extend((block.len() as u32).to_le_bytes());
+        frame.extend(block);
+    }
+    let (header, payload) = frame.split_at_mut(FRAME_HEADER);
+    header[..4].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+    header[4..8].copy_from_slice(&crc32fast::hash(payload).to_le_bytes());
+    let header_crc = crc32fast::hash(&header[..8]);
+    header[8..].copy_from_slice(&header_crc.to_le_bytes());
+    frame
+}
+
+fn encode_block(rows: &[ParsedRow]) -> Vec<u8> {
     let mut raw = Vec::with_capacity(rows.len() * 256);
     let put_str = |raw: &mut Vec<u8>, s: &str| {
         raw.extend((s.len() as u32).to_le_bytes());
@@ -89,13 +115,7 @@ pub fn encode_frame(rows: &[ParsedRow]) -> Vec<u8> {
             }
         }
     }
-    let payload = lz4_flex::compress_prepend_size(&raw);
-    let mut frame = Vec::with_capacity(FRAME_HEADER + payload.len());
-    frame.extend((payload.len() as u32).to_le_bytes());
-    frame.extend(crc32fast::hash(&payload).to_le_bytes());
-    frame.extend(crc32fast::hash(&frame).to_le_bytes());
-    frame.extend(payload);
-    frame
+    lz4_flex::compress_prepend_size(&raw)
 }
 
 /// Reads the fields written by `encode_frame`.
@@ -148,7 +168,17 @@ impl<'a> Reader<'a> {
 }
 
 fn decode_payload(payload: &[u8]) -> Option<Vec<ParsedRow>> {
-    let raw = lz4_flex::decompress_size_prepended(payload).ok()?;
+    let mut blocks = Reader(payload);
+    let mut rows = Vec::new();
+    while !blocks.0.is_empty() {
+        let len = blocks.u32()?;
+        rows.extend(decode_block(blocks.bytes(len)?)?);
+    }
+    Some(rows)
+}
+
+fn decode_block(block: &[u8]) -> Option<Vec<ParsedRow>> {
+    let raw = lz4_flex::decompress_size_prepended(block).ok()?;
     let mut reader = Reader(&raw);
     let mut rows = Vec::new();
     while !reader.0.is_empty() {
@@ -160,8 +190,13 @@ fn decode_payload(payload: &[u8]) -> Option<Vec<ParsedRow>> {
 /// Decodes a whole file, passing on the rows of each intact frame. Returns whether damage was
 /// found, and the size of an incomplete write at the end.
 fn read_frames(data: &[u8], mut on_rows: impl FnMut(Vec<ParsedRow>)) -> (bool, usize) {
-    let Some(frames) = data.strip_prefix(MAGIC) else {
-        return (!MAGIC.starts_with(data), 0);
+    let (frames, decode): (_, fn(&[u8]) -> _) = if let Some(frames) = data.strip_prefix(MAGIC) {
+        (frames, decode_payload)
+    } else if let Some(frames) = data.strip_prefix(MAGIC_1_1_0) {
+        (frames, decode_block)
+    } else {
+        let cut_short = [MAGIC, MAGIC_1_1_0].iter().any(|m| m.starts_with(data));
+        return (!cut_short, 0);
     };
     let mut reader = Reader(frames);
     let mut damaged = false;
@@ -190,7 +225,7 @@ fn read_frames(data: &[u8], mut on_rows: impl FnMut(Vec<ParsedRow>)) -> (bool, u
             return (damaged, rest.len());
         };
         let intact = crc32fast::hash(payload) as usize == crc;
-        match intact.then(|| decode_payload(payload)).flatten() {
+        match intact.then(|| decode(payload)).flatten() {
             Some(rows) => on_rows(rows),
             None => damaged = true,
         }
@@ -371,12 +406,15 @@ impl Wal {
         self.current.as_ref().map(|c| c.id.as_str())
     }
 
+    /// Starts a new file with the next append. Returns the id of the current one, to be passed to
+    /// `forget` once its rows are in a segment.
+    pub fn seal(&mut self) -> Option<String> {
+        self.broken = false;
+        self.current.take().map(|cur| cur.id)
+    }
+
     /// Drops the log of rows that are now in a segment, or that were never accepted.
     pub fn rotate(&mut self) -> io::Result<()> {
-        self.broken = false;
-        match self.current.take() {
-            Some(cur) => forget(&self.db_dir, &cur.id),
-            None => Ok(()),
-        }
+        self.seal().map_or(Ok(()), |id| forget(&self.db_dir, &id))
     }
 }

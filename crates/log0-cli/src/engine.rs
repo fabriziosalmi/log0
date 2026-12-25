@@ -270,18 +270,56 @@ impl IngestQueue {
 
 /// Rows accepted but not in a segment yet. They are logged first, so that a crash cannot lose
 /// what a client was told is stored.
+///
+/// While one full buffer is written as a segment in the background, the next one is filled.
 pub struct Buffer {
     store: Arc<Store>,
     metrics: Arc<Metrics>,
     cfg: IngestConfig,
     wal: Wal,
     builder: SegmentBuilder,
-    /// Set after a failed flush: writing a segment only to fail again is expensive.
-    retry_at: Option<Instant>,
+    sealed: Option<Sealed>,
+}
+
+/// A buffer that takes no more rows, on its way to a segment.
+struct Sealed {
+    builder: Arc<SegmentBuilder>,
+    state: Writing,
+}
+
+enum Writing {
+    Running(std::thread::JoinHandle<Result<(), String>>),
+    /// Writing a segment only to fail again is expensive.
+    Failed {
+        error: String,
+        retry_at: Instant,
+    },
+}
+
+/// Writes `builder` as a segment, and makes it visible to queries.
+fn write_sealed(store: &Store, metrics: &Metrics, builder: &SegmentBuilder) -> Result<(), String> {
+    write_segment(&store.dir, builder).map_err(|e| format!("segment flush failed: {e}"))?;
+    metrics.flushed_segments.fetch_add(1, Ordering::Relaxed);
+    metrics
+        .buffered_rows
+        .fetch_sub(builder.len() as u64, Ordering::Relaxed);
+    for id in &builder.wal_ids {
+        if let Err(e) = wal::forget(&store.dir, id) {
+            // Harmless: the segment tells that the file must not be replayed.
+            eprintln!("[log0 serve] cannot delete a write-ahead log file: {e}");
+        }
+    }
+    // The rows are stored, so this must not lead to a retry. Every tick refreshes again.
+    if let Err(e) = store.refresh() {
+        eprintln!("[log0 serve] segment open failed: {e}");
+    }
+    Ok(())
 }
 
 impl Buffer {
     const RETRY_DELAY: Duration = Duration::from_secs(1);
+    /// Two buffers larger than this must not be in memory at the same time.
+    const MAX_BACKGROUND_BYTES: usize = 256 * 1024 * 1024;
 
     pub fn new(
         store: Arc<Store>,
@@ -292,7 +330,7 @@ impl Buffer {
         Ok(Self {
             wal: Wal::new(&store.dir, sync)?,
             builder: cfg.new_builder(),
-            retry_at: None,
+            sealed: None,
             store,
             metrics,
             cfg,
@@ -317,7 +355,7 @@ impl Buffer {
                         tokio::task::block_in_place(|| self.handle(msgs.drain(..)));
                     }
                     _ = ticker.tick() => tokio::task::block_in_place(|| {
-                        self.flush_logged();
+                        self.flush_in_background();
                         // Changes made by other processes.
                         if let Err(e) = self.store.refresh() {
                             eprintln!("[log0 serve] refresh error: {e}");
@@ -325,7 +363,8 @@ impl Buffer {
                     }),
                 }
             }
-            tokio::task::block_in_place(|| self.flush_logged());
+            // Errors are already logged.
+            let _ = tokio::task::block_in_place(|| self.flush());
         });
         (queue, writer)
     }
@@ -344,14 +383,15 @@ impl Buffer {
         self.accept(group);
     }
 
-    /// Logs a group of batches with a single fsync, then buffers and acknowledges them.
+    /// Logs a group of batches with a single fsync, then acknowledges and buffers them.
     fn accept(&mut self, group: Vec<(Batch, Option<Reply<()>>)>) {
         if group.is_empty() {
             return;
         }
-        // Full, or without a usable log, because of an earlier failure.
-        if self.must_flush() && self.retry_at.is_none_or(|t| t <= Instant::now()) {
-            self.flush_logged();
+        // Full while the previous buffer was still being written, or without a usable log.
+        if self.must_flush() {
+            self.settle(false);
+            self.flush_in_background();
         }
         let logged = if self.must_flush() {
             Err("segments cannot be written: see the server log".to_string())
@@ -363,25 +403,32 @@ impl Buffer {
                 format!("write-ahead log: {e}")
             })
         };
+        let mut batches = Vec::with_capacity(group.len());
         for (batch, reply) in group {
-            if logged.is_ok() {
-                for row in batch.rows {
-                    self.builder
-                        .push_row(row.ts_ns, &row.stream, row.severity, row.fields);
-                }
-            } else {
-                let rejected = batch.rows.len() as u64;
-                self.metrics
-                    .rejected_rows
-                    .fetch_add(rejected, Ordering::Relaxed);
-            }
+            // The rows are safe: the client can go on while they are buffered.
             if let Some(reply) = reply {
                 let _ = reply.send(logged.clone());
             }
+            batches.push(batch);
         }
-        self.count_buffered();
-        if logged.is_ok() && self.must_flush() {
-            self.flush_logged();
+        let rows = batches.iter().map(|b| b.rows.len() as u64).sum::<u64>();
+        if logged.is_err() {
+            self.metrics
+                .rejected_rows
+                .fetch_add(rows, Ordering::Relaxed);
+            return;
+        }
+        for batch in batches {
+            for row in batch.rows {
+                self.builder
+                    .push_row(row.ts_ns, &row.stream, row.severity, row.fields);
+            }
+        }
+        self.metrics
+            .buffered_rows
+            .fetch_add(rows, Ordering::Relaxed);
+        if self.must_flush() {
+            self.flush_in_background();
         }
     }
 
@@ -389,45 +436,220 @@ impl Buffer {
         self.cfg.is_full(&self.builder) || self.wal.is_broken()
     }
 
-    fn count_buffered(&self) {
-        let rows = self.builder.len() as u64;
-        self.metrics.buffered_rows.store(rows, Ordering::Relaxed);
-    }
-
-    fn flush_logged(&mut self) {
-        if let Err(e) = self.flush() {
-            eprintln!("[log0 serve] {e}");
-        }
-    }
-
-    /// Moves the buffered rows into a segment. On error they stay buffered and logged.
-    fn flush(&mut self) -> Result<usize, String> {
-        let rows = self.builder.len();
-        if rows > 0 {
-            self.builder.wal_ids = self.wal.current_id().map(Into::into).into_iter().collect();
-            if let Err(e) = write_segment(&self.store.dir, &self.builder) {
-                self.retry_at = Some(Instant::now() + Self::RETRY_DELAY);
-                self.metrics.flush_errors.fetch_add(1, Ordering::Relaxed);
-                return Err(format!("segment flush failed: {e}"));
+    /// Starts to write the buffered rows, unless the previous buffer is not written yet.
+    fn flush_in_background(&mut self) {
+        self.poll();
+        if self.sealed.is_none() {
+            let large = self.builder.mem_bytes() > Self::MAX_BACKGROUND_BYTES;
+            self.seal();
+            if large {
+                self.settle(false);
             }
-            self.builder = self.cfg.new_builder();
-            self.metrics
-                .flushed_segments
-                .fetch_add(1, Ordering::Relaxed);
-            self.count_buffered();
         }
-        self.retry_at = None;
-        if (rows > 0 || self.wal.is_broken())
-            && let Err(e) = self.wal.rotate()
+    }
+
+    /// Hands the buffered rows over to the background. Nothing else may be there.
+    fn seal(&mut self) {
+        if self.builder.is_empty() {
+            if self.wal.is_broken()
+                && let Err(e) = self.wal.rotate()
+            {
+                eprintln!("[log0 serve] cannot delete a write-ahead log file: {e}");
+            }
+            return;
+        }
+        let mut builder = std::mem::replace(&mut self.builder, self.cfg.new_builder());
+        builder.wal_ids = self.wal.seal().into_iter().collect();
+        self.write(Arc::new(builder));
+    }
+
+    fn write(&mut self, builder: Arc<SegmentBuilder>) {
+        let job = {
+            let (store, metrics) = (self.store.clone(), self.metrics.clone());
+            let builder = builder.clone();
+            move || write_sealed(&store, &metrics, &builder)
+        };
+        let thread = std::thread::Builder::new().name("log0-flush".into());
+        let state = match thread.spawn(job) {
+            Ok(thread) => Writing::Running(thread),
+            Err(e) => self.failed(format!("cannot start a thread: {e}")),
+        };
+        self.sealed = Some(Sealed { builder, state });
+    }
+
+    fn failed(&self, error: String) -> Writing {
+        self.metrics.flush_errors.fetch_add(1, Ordering::Relaxed);
+        eprintln!("[log0 serve] {error}");
+        Writing::Failed {
+            error,
+            retry_at: Instant::now() + Self::RETRY_DELAY,
+        }
+    }
+
+    /// Takes note of a finished write, and starts a failed one again when it is time.
+    fn poll(&mut self) {
+        match &self.sealed {
+            Some(Sealed {
+                state: Writing::Running(thread),
+                ..
+            }) if thread.is_finished() => self.settle(false),
+            Some(Sealed {
+                state: Writing::Failed { retry_at, .. },
+                builder,
+            }) if *retry_at <= Instant::now() => self.write(builder.clone()),
+            _ => {}
+        }
+    }
+
+    /// Waits for the write in progress. With `retry`, a write that failed before is repeated.
+    fn settle(&mut self, retry: bool) {
+        if let Some(Sealed {
+            state: Writing::Failed { retry_at, .. },
+            builder,
+        }) = &self.sealed
+            && (retry || *retry_at <= Instant::now())
         {
-            // Harmless: the segment tells that the file must not be replayed.
-            eprintln!("[log0 serve] cannot delete a write-ahead log file: {e}");
+            self.write(builder.clone());
         }
-        if rows > 0 {
-            self.store
-                .refresh()
-                .map_err(|e| format!("segment open failed: {e}"))?;
+        if let Some(Sealed { state, builder }) = self.sealed.take() {
+            let state = match state {
+                Writing::Running(thread) => match thread.join() {
+                    Ok(Ok(())) => return,
+                    Ok(Err(e)) => self.failed(e),
+                    Err(_) => self.failed("segment flush failed: it panicked".into()),
+                },
+                failed => failed,
+            };
+            self.sealed = Some(Sealed { builder, state });
         }
+    }
+
+    /// Moves all rows into segments, and waits for them to be visible. Returns how many they
+    /// were. On error they stay buffered and logged.
+    fn flush(&mut self) -> Result<usize, String> {
+        let mut rows = 0;
+        for next in [false, true] {
+            if next {
+                self.seal();
+            }
+            rows += self.sealed.as_ref().map_or(0, |s| s.builder.len());
+            self.settle(true);
+            if let Some(Sealed {
+                state: Writing::Failed { error, .. },
+                ..
+            }) = &self.sealed
+            {
+                return Err(error.clone());
+            }
+        }
+        self.store
+            .refresh()
+            .map_err(|e| format!("segment open failed: {e}"))?;
         Ok(rows)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Fixture {
+        dir: PathBuf,
+        store: Arc<Store>,
+        metrics: Arc<Metrics>,
+        queue: IngestQueue,
+        writer: JoinHandle<()>,
+    }
+
+    fn start(name: &str, max_rows: usize) -> Fixture {
+        let dir = std::env::temp_dir().join(format!("log0-engine-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(Store::open(dir.clone()).unwrap());
+        let metrics = Arc::new(Metrics::default());
+        let cfg = IngestConfig {
+            max_segment_rows: max_rows,
+            ..IngestConfig::default()
+        };
+        let buffer = Buffer::new(store.clone(), metrics.clone(), cfg, WalSync::Off).unwrap();
+        let (queue, writer) = buffer.spawn(Duration::from_secs(3600));
+        Fixture {
+            dir,
+            store,
+            metrics,
+            queue,
+            writer,
+        }
+    }
+
+    fn batch(n: i64) -> Batch {
+        let row = |i| ParsedRow {
+            ts_ns: i,
+            stream: "s".into(),
+            severity: 3,
+            fields: Vec::new(),
+        };
+        Batch::new((n * 10..n * 10 + 10).map(row).collect())
+    }
+
+    fn stored_rows(store: &Store) -> usize {
+        let db = store.snapshot();
+        db.segments.iter().map(|s| s.manifest.rows).sum()
+    }
+
+    fn logs(dir: &std::path::Path) -> usize {
+        std::fs::read_dir(dir.join("wal")).map_or(0, Iterator::count)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn full_buffers_are_written_while_others_fill() {
+        let f = start("background", 25);
+        for n in 0..100 {
+            f.queue.store(batch(n)).await.unwrap();
+        }
+        assert!(f.metrics.flushed_segments.load(Ordering::Relaxed) > 10);
+        f.queue.flush().await.unwrap();
+        assert_eq!(stored_rows(&f.store), 1000);
+        assert_eq!(f.metrics.buffered_rows.load(Ordering::Relaxed), 0);
+        assert_eq!(logs(&f.dir), 0);
+
+        // What is still buffered at shutdown is written too.
+        f.queue.store(batch(100)).await.unwrap();
+        drop(f.queue);
+        f.writer.await.unwrap();
+        assert_eq!(stored_rows(&f.store), 1010);
+        assert_eq!(logs(&f.dir), 0);
+        std::fs::remove_dir_all(&f.dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn failed_background_writes_lose_and_repeat_nothing() {
+        let f = start("failing", 25);
+        let away = f.dir.with_extension("away");
+        let _ = std::fs::remove_dir_all(&away);
+        f.queue.store(batch(0)).await.unwrap();
+
+        // No segment can be written, and no log can be started.
+        std::fs::rename(&f.dir, &away).unwrap();
+        std::fs::write(&f.dir, "").unwrap();
+        assert!(f.queue.flush().await.is_err());
+        let mut accepted = 1;
+        for n in 1..20 {
+            accepted += usize::from(f.queue.store(batch(n)).await.is_ok());
+        }
+        assert!(accepted < 20);
+        assert_eq!(stored_rows(&f.store), 0);
+        assert!(f.metrics.flush_errors.load(Ordering::Relaxed) > 0);
+
+        std::fs::remove_file(&f.dir).unwrap();
+        std::fs::rename(&away, &f.dir).unwrap();
+        f.queue.flush().await.unwrap();
+        assert_eq!(stored_rows(&f.store), accepted * 10);
+        f.queue.store(batch(20)).await.unwrap();
+        f.queue.flush().await.unwrap();
+        assert_eq!(stored_rows(&f.store), (accepted + 1) * 10);
+        assert_eq!(f.metrics.buffered_rows.load(Ordering::Relaxed), 0);
+        assert_eq!(logs(&f.dir), 0);
+        std::fs::remove_dir_all(&f.dir).unwrap();
     }
 }

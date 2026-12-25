@@ -90,6 +90,63 @@ fn logged_rows_are_recovered_once_with_their_types() {
     assert!(rows.contains(&expected), "{rows:?}");
 }
 
+/// Written by `log0 serve` 1.1.0, killed after two requests.
+#[test]
+fn log_of_version_1_1_0_is_recovered() {
+    let db = TestDb::new("v110");
+    let path = db.0.join("wal/1798191063969799146_31708_0.wal");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, include_bytes!("data/v1.1.0.wal")).unwrap();
+    let rec = db.recover();
+    assert_eq!(
+        (rec.rows, rec.damaged.len(), rec.incomplete_bytes),
+        (3, 0, 0)
+    );
+    assert!(db.logs().is_empty());
+    let expected = serde_json::json!({
+        "ts": "2026-01-01T00:00:00.000000000Z", "stream": "a", "severity": "error",
+        "msg": "héllo", "n": 1, "f": 1.5, "ok": true,
+    });
+    let rows = db.rows();
+    assert_eq!(rows.len(), 3);
+    assert!(rows.contains(&expected), "{rows:?}");
+}
+
+/// Large batches are compressed in several blocks, but stay one write: all or nothing.
+#[test]
+fn large_batch_is_recovered_entirely_or_not_at_all() {
+    let db = TestDb::new("large");
+    let batch: Vec<ParsedRow> = (0..5000).map(row).collect();
+    let mut log = Wal::new(&db.0, WalSync::Always).unwrap();
+    let frames = [wal::encode_frame(&[row(5000)]), wal::encode_frame(&batch)];
+    log.append(frames.iter().map(Vec::as_slice)).unwrap();
+    drop(log);
+    let path = db.logs().remove(0);
+    let full = std::fs::read(&path).unwrap();
+
+    std::fs::write(&path, &full[..full.len() - 1]).unwrap();
+    let rec = db.recover();
+    assert_eq!((rec.rows, rec.damaged.len()), (1, 0));
+
+    // In a new file, because the segment above tells that the rows of this one are stored.
+    let other = path.with_file_name("1_1_1.wal");
+    let mut data = full.clone();
+    let middle = full.len() / 2;
+    data[middle] ^= 1;
+    std::fs::write(&other, &data).unwrap();
+    let rec = db.recover();
+    assert_eq!((rec.rows, rec.damaged.len()), (1, 1));
+
+    std::fs::write(path.with_file_name("1_1_2.wal"), &full).unwrap();
+    assert_eq!(db.recover().rows, 5001);
+    let mut found: Vec<i64> = rows(&db.0, "n<5000 | limit 10000")
+        .iter()
+        .map(|r| r["n"].as_i64().unwrap())
+        .collect();
+    found.sort_unstable();
+    assert_eq!(found, (0..5000).collect::<Vec<_>>());
+}
+
 /// A crash can cut the last write anywhere. Everything before it was acknowledged.
 #[test]
 fn incomplete_last_write_is_dropped() {
