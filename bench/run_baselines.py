@@ -660,7 +660,7 @@ def main():
     ap.add_argument("--oracle", required=True, type=Path)
     ap.add_argument("--engines", default="log0,victorialogs,clickhouse,opensearch,ripgrep-raw,ripgrep-zst")
     ap.add_argument("--runs", type=int, default=5)
-    ap.add_argument("--log0-image", default="ghcr.io/fabriziosalmi/log0:1.1.0")
+    ap.add_argument("--log0-image", default="ghcr.io/fabriziosalmi/log0:1.2.0")
     ap.add_argument("--out", type=Path, required=True)
     args = ap.parse_args()
 

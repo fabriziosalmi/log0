@@ -4,6 +4,8 @@ All notable changes to `log0` are documented in this file.
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-25
+
 Databases of versions 1.0.0 and 1.1.0 work as they are, and so does the write-ahead log that a crash of 1.1.0 leaves behind. The opposite does not hold: if you go back to 1.1.0, stop the server cleanly first. Otherwise 1.1.0 sets the new log aside as damaged, without deleting it.
 
 ### Changed
