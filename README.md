@@ -2,11 +2,11 @@
 
 **Fast, tiny, zero-config log search in a single small binary (~3 MB download).**
 
-`log0` stores and searches hundreds of millions of log lines on one machine without a cluster, without schemas, and without gigabytes of RAM. It compresses 42 GB of raw JSON logs down to **3.5 GB on disk**, ingests over **600,000 lines per second**, and answers searches in **milliseconds** while staying under **500 MB of memory**.
+`log0` stores and searches hundreds of millions of log lines on one machine without a cluster, without schemas, and without gigabytes of RAM. It compresses 42 GB of raw JSON logs down to **3.5 GB on disk**, indexes files at over **600,000 lines per second** on an Apple M4, and answers searches in **milliseconds** while staying under **500 MB of memory**.
 
 It drops straight into your existing tools: **Grafana**, **OpenObserve**, **Vector**, **Fluent Bit**, **OpenTelemetry**, **Caddy**, **Nginx**, **Syslog**, **S3 / Garage**, and **AI agents via MCP**.
 
-![log0 Benchmark Comparison](bench/log0-benchmark-linkedin.svg)
+![Disk space and response time of log0 1.1.0, VictoriaLogs, ClickHouse, and OpenSearch](bench/log0-1.1.0-comparison.svg)
 
 ---
 
@@ -169,9 +169,21 @@ In end-to-end tests against Garage S3 (1M rows), `log0 archive` freed **93.6% of
 
 ## Benchmarks
 
-All results below are from version 1.0.0, before the write-ahead log, and are measured on deterministic corpora (`SplitMix64`, seed `42`) and verified **10/10 exact** against a streaming reference oracle (`log0-bench oracle`).
+### log0 1.1.0 Against Other Engines (1,000,000 Rows, 4-Core Linux VM)
 
-### 1. Head-to-Head on 1,000,000 Rows (Apple M4 Pro, HTTP Loopback)
+Each engine ran alone in Docker with the same limits, and was used over HTTP by the same client. Every answer was checked. Method and all queries: [bench/RESULTS_1.1.0.md](bench/RESULTS_1.1.0.md).
+
+| | log0 1.1.0 | VictoriaLogs 1.56.0 | ClickHouse 26.12.6 | OpenSearch 3.10.1 |
+| :--- | :---: | :---: | :---: | :---: |
+| Ingest (rows/s) | 139k | 174k | **250k** | 24k |
+| On disk (bytes/row) | **38.9** | 61.7 | 73.6 | 275.1 |
+| Mean of Q1-Q10 | **2.9 ms** | 18.7 ms | 9.4 ms | 4.5 ms |
+
+By default, `log0` and OpenSearch sync each request to disk before they confirm it. ClickHouse and VictoriaLogs do not.
+
+The results below are from version 1.0.0, before the write-ahead log, on Apple M4 machines. They are measured on deterministic corpora (`SplitMix64`, seed `42`) and verified **10/10 exact** against a streaming reference oracle (`log0-bench oracle`).
+
+### Version 1.0.0: 1,000,000 Rows (Apple M4 Pro, HTTP Loopback)
 
 Corpus: `infra-waf-smoke` (`432.9 MiB` raw NDJSON). Full tables, 3-epoch schema-drift `app-json` results, and pruning break-tests in [bench/RESULTS_SMOKE.md](bench/RESULTS_SMOKE.md).
 
@@ -185,7 +197,7 @@ Corpus: `infra-waf-smoke` (`432.9 MiB` raw NDJSON). Full tables, 3-epoch schema-
 | Q8 (`topk(20)` IP) | **1.54 / 3.63 ms** | 42.73 ms | 13.26 ms | 4.21 ms | N/A |
 | Q10 (multi-field bool) | **0.74 / 0.98 ms** | 7.11 ms | 3.24 ms | 5.94 ms | N/A |
 
-### 2. Single-Node Scale: 50M and 100M Rows on 16 GB RAM (Apple M4)
+### Version 1.0.0: Single-Node Scale, 50M and 100M Rows on 16 GB RAM (Apple M4)
 
 Streamed directly via OS pipe. Full tables and Linux `POSIX_FADV_DONTNEED` cold-cache CLI results (`Q1`-`Q10` all `3.7 - 9.8 ms`) in [bench/RESULTS_SCALE.md](bench/RESULTS_SCALE.md).
 
