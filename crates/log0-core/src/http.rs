@@ -351,13 +351,37 @@ pub fn repeatable_request(
     Ok(response)
 }
 
+/// Acknowledges what it receives at once. On a reused connection Linux waits up to 40 ms, and some
+/// servers, such as Garage, do not send the body of a response before that.
+struct Tcp(TcpStream);
+
+impl Read for Tcp {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        // Linux forgets this setting by itself. It only affects speed, so errors do not matter.
+        #[cfg(target_os = "linux")]
+        let _ = std::os::linux::net::TcpStreamExt::set_quickack(&self.0, true);
+        self.0.read(buf)
+    }
+}
+
+impl Write for Tcp {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
 fn open(endpoint: &Endpoint) -> io::Result<Connection> {
-    let mut tcp = connect(endpoint)
+    let tcp = connect(endpoint)
         .map_err(|e| io::Error::new(e.kind(), format!("connect {endpoint} failed: {e}")))?;
     tcp.set_read_timeout(Some(Duration::from_secs(30)))?;
     tcp.set_write_timeout(Some(Duration::from_secs(60)))?;
     // Otherwise the end of a request can wait for the server to acknowledge the start.
     tcp.set_nodelay(true)?;
+    let mut tcp = Tcp(tcp);
     if !endpoint.tls {
         return Ok(BufReader::new(Box::new(tcp)));
     }

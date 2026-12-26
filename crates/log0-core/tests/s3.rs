@@ -274,6 +274,16 @@ fn archive_over_https() {
     assert!(db.files("data.l0b").is_empty());
     assert_eq!(s3.connections.load(Ordering::SeqCst) - before, 1);
     assert_eq!((s3.count(), db.count()), (2, 2));
+    // The fake server sends the head and the body of a response separately, like Garage. Waiting
+    // for delayed acknowledgements would take 40 ms for each request.
+    #[cfg(target_os = "linux")]
+    {
+        let start = std::time::Instant::now();
+        for _ in 0..50 {
+            assert_eq!(db.count(), 2);
+        }
+        assert!(start.elapsed().as_millis() < 1500, "{:?}", start.elapsed());
+    }
     // The server closes connections that the client keeps for later.
     s3.set(CLOSE);
     for _ in 0..3 {
