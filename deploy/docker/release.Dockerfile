@@ -12,7 +12,7 @@ LABEL org.opencontainers.image.title="log0" \
       org.opencontainers.image.licenses="Apache-2.0"
 
 COPY ${TARGETARCH}/log0 /usr/local/bin/log0
-COPY ${TARGETARCH}/LICENSE /usr/share/doc/log0/LICENSE
+COPY ${TARGETARCH}/LICENSE ${TARGETARCH}/NOTICE /usr/share/doc/log0/
 COPY --chown=65532:65532 data /data
 
 VOLUME ["/data"]

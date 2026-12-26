@@ -33,6 +33,7 @@ LABEL org.opencontainers.image.title="log0" \
       org.opencontainers.image.licenses="Apache-2.0"
 
 COPY --from=builder /src/target/release/log0 /usr/local/bin/log0
+COPY LICENSE NOTICE /usr/share/doc/log0/
 COPY --from=builder --chown=65532:65532 /data /data
 
 VOLUME ["/data"]
