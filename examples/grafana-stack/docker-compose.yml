@@ -4,9 +4,10 @@ services:
       context: ../..
       dockerfile: Dockerfile
     image: log0:local
+    # Reachable from this machine only: there is no authentication.
     ports:
-      - "9420:9420"
-      - "5514:5514/udp"
+      - "127.0.0.1:9420:9420"
+      - "127.0.0.1:5514:5514/udp"
     volumes:
       - log0-data:/data
     command:
@@ -28,7 +29,7 @@ services:
   grafana:
     image: grafana/grafana-oss:11.6.0
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     environment:
       GF_AUTH_ANONYMOUS_ENABLED: "true"
       GF_AUTH_ANONYMOUS_ORG_ROLE: "Admin"

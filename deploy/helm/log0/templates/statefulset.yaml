@@ -18,11 +18,15 @@ spec:
         app.kubernetes.io/name: log0
         app.kubernetes.io/instance: {{ .Release.Name }}
     spec:
+      # log0 does not use the Kubernetes API.
+      automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
         runAsGroup: 65532
         fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: log0
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"

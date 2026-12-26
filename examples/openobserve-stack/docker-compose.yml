@@ -4,9 +4,10 @@ services:
       context: ../..
       dockerfile: Dockerfile
     image: log0:local
+    # Reachable from this machine only: there is no authentication.
     ports:
-      - "9420:9420"
-      - "5514:5514/udp"
+      - "127.0.0.1:9420:9420"
+      - "127.0.0.1:5514:5514/udp"
     volumes:
       - log0-data:/data
     command:
@@ -28,7 +29,7 @@ services:
   openobserve:
     image: public.ecr.aws/zinclabs/openobserve:latest
     ports:
-      - "5080:5080"
+      - "127.0.0.1:5080:5080"
     environment:
       ZO_DATA_DIR: "/data"
       ZO_ROOT_USER_EMAIL: "${ZO_ROOT_USER_EMAIL:-admin@example.com}"
