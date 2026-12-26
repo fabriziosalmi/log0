@@ -82,7 +82,7 @@ Ready-to-copy configs for **Vector**, **Fluent Bit**, **Promtail**, **Alloy**, *
 ```text
 status>=500 stream=edge/caddy                      # terms are ANDed
 severity=error OR (status=404 uri=~"^/api/")       # OR, parentheses, regular expressions
-msg~"timed out" NOT client_ip in 10.0.0.0/8        # phrases, CIDR ranges, negation
+msg~"timed out" NOT client_ip in 10.0.0.0/8        # phrases, IPv4 and IPv6 ranges, negation
 status!=200 ts>=2026-01-01T00:00:00Z | topk 10 uri # then: count, topk, histogram 5m, limit 50
 ```
 

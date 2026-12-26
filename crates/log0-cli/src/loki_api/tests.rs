@@ -108,6 +108,8 @@ fn labels_resolve_to_stored_fields() {
         ),
         (r#"{} | addr = ip("10.0.0.0/8")"#, "e"),
         (r#"{} | addr != ip("10.1.2.3")"#, "abcd"),
+        (r#"{} | addr = ip("2001:db8::1")"#, ""),
+        (r#"{} | addr != ip("2001:db8::/32")"#, "abcde"),
         (r#"{} | json | msg="inner""#, "c"),
         (r#"{} | json | msg="fine""#, "b"),
         // Lines come from `msg`, from other fields, or are the whole row.

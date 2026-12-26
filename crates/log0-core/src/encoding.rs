@@ -8,7 +8,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use rustc_hash::FxHashMap;
 use thiserror::Error;
 
-use crate::types::{CompressionCodec, format_canonical_uuid, parse_canonical_uuid};
+use crate::types::{CompressionCodec, IpRange, format_canonical_uuid, parse_canonical_uuid};
 
 thread_local! {
     static ZSTD_DECOMPRESSOR: RefCell<zstd::bulk::Decompressor<'static>> =
@@ -958,8 +958,7 @@ pub fn count_ip_cidr_with_ts(
     count: usize,
     start_ns: i64,
     end_ns: i64,
-    net: u32,
-    mask: u32,
+    range: IpRange,
 ) -> Result<u64, CodecError> {
     if count == 0 {
         return Ok(0);
@@ -1002,16 +1001,18 @@ pub fn count_ip_cidr_with_ts(
                 if ip_pos + 16 > ip_buf.len() {
                     return Err(CodecError::Corrupt("ipv6 EOF"));
                 }
+                if cur_ts >= start_ns && cur_ts < end_ns {
+                    let oct: [u8; 16] = ip_buf[ip_pos..ip_pos + 16].try_into().unwrap();
+                    cnt += u64::from(range.contains(Ipv6Addr::from(oct).into()));
+                }
                 ip_pos += 16;
             } else {
                 if ip_pos + 4 > ip_buf.len() {
                     return Err(CodecError::Corrupt("ipv4 EOF"));
                 }
                 if cur_ts >= start_ns && cur_ts < end_ns {
-                    let u = u32::from_be_bytes(ip_buf[ip_pos..ip_pos + 4].try_into().unwrap());
-                    if (u & mask) == net {
-                        cnt += 1;
-                    }
+                    let oct: [u8; 4] = ip_buf[ip_pos..ip_pos + 4].try_into().unwrap();
+                    cnt += u64::from(range.contains(Ipv4Addr::from(oct).into()));
                 }
                 ip_pos += 4;
             }
@@ -1295,26 +1296,14 @@ pub fn count_dict_ip_cidr_with_ts(
     count: usize,
     start_ns: i64,
     end_ns: i64,
-    net: u32,
-    mask: u32,
+    range: IpRange,
 ) -> Result<u64, CodecError> {
     if count == 0 {
         return Ok(0);
     }
     let (ip_present, _nn, dict, width, id_bytes) = parse_dict_ip_header(ip_buf, count)?;
-    let mut dict_in_cidr = Vec::with_capacity(dict.len());
-    let mut any_match = false;
-    for ip in &dict {
-        let m = match ip {
-            IpAddr::V4(v4) => (u32::from(*v4) & mask) == net,
-            IpAddr::V6(_) => false,
-        };
-        if m {
-            any_match = true;
-        }
-        dict_in_cidr.push(m);
-    }
-    if !any_match {
+    let dict_in_range: Vec<bool> = dict.iter().map(|&ip| range.contains(ip)).collect();
+    if !dict_in_range.contains(&true) {
         return Ok(0);
     }
 
@@ -1348,7 +1337,7 @@ pub fn count_dict_ip_cidr_with_ts(
             nn_idx += 1;
             if cur_ts >= start_ns
                 && cur_ts < end_ns
-                && *dict_in_cidr
+                && *dict_in_range
                     .get(id)
                     .ok_or(CodecError::Corrupt("dict_ip id OOB"))?
             {

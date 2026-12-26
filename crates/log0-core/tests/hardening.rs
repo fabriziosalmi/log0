@@ -10,6 +10,7 @@ use log0_core::template::{
     MAX_TEMPLATES_PER_SEGMENT, RAW_FALLBACK_TID, TemplateMatch, TemplateTableBuilder,
     classify_template_substring, decode_template_ids, decode_template_params, reconstruct_template,
 };
+use log0_core::types::IpRange;
 use log0_core::{CellValue, CompressionCodec, IngestConfig, SegmentReader, ingest_ndjson_reader};
 use rustc_hash::FxHashMap;
 
@@ -32,6 +33,7 @@ fn fuzz_binary_decoders_never_panic_on_malformed_input() {
     let mut rng = Lcg(0xDEAD_BEEF_CAFE_BABE);
     let ip_v4 = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77));
     let ip_v6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
+    let ranges = ["10.24.0.0/16", "2001:db8::/32"].map(|s| IpRange::parse(s).unwrap());
 
     for i in 0..2_000 {
         let len = (rng.next() % 128) as usize;
@@ -47,8 +49,9 @@ fn fuzz_binary_decoders_never_panic_on_malformed_input() {
         let _ = decode_ip_col(&buf, count);
         let _ = decode_dict_ip_col(&buf, count);
         let _ = count_dict_ip_eq(&buf, count, ip_v4);
-        let _ =
-            count_dict_ip_cidr_with_ts(&buf, &buf, count, 0, i64::MAX, 0x0a18_0000, 0xffff_0000);
+        for range in ranges {
+            let _ = count_dict_ip_cidr_with_ts(&buf, &buf, count, 0, i64::MAX, range);
+        }
         let _ = for_each_dict_ip_count(&buf, count, |_, _| {});
         let _ = decode_uuid_or_str_col(&buf, count);
         let _ = decode_dict_str_col(&buf, count);
@@ -58,7 +61,9 @@ fn fuzz_binary_decoders_never_panic_on_malformed_input() {
         let _ = count_uuid_or_str_eq(&buf, count, "needle-1");
         let _ = count_ip_eq(&buf, count, ip_v4);
         let _ = count_ip_eq(&buf, count, ip_v6);
-        let _ = count_ip_cidr_with_ts(&buf, &buf, count, 0, i64::MAX, 0x0a18_0000, 0xffff_0000);
+        for range in ranges {
+            let _ = count_ip_cidr_with_ts(&buf, &buf, count, 0, i64::MAX, range);
+        }
         let _ = count_i64_pair_range(&buf, &buf, count, 500, 500);
         let mut m4 = FxHashMap::default();
         let mut m6 = FxHashMap::default();
@@ -326,5 +331,44 @@ fn integer_columns_round_trip_and_filter_like_a_naive_scan() {
             let got = count_i64_pair_range(&raw_a, &raw_b, count, min_a, min_b).unwrap();
             assert_eq!(got, expected);
         }
+    }
+}
+
+/// Segments of older versions can hold addresses without a dictionary.
+#[test]
+fn ip_ranges_agree_across_encodings() {
+    let mut rng = Lcg(7);
+    let ips: Vec<Option<IpAddr>> = (0..500)
+        .map(|_| match rng.next() >> 40 & 3 {
+            0 => None,
+            1 => Some(Ipv4Addr::new(10, (rng.next() >> 62) as u8, 0, 1).into()),
+            _ => {
+                let host = (rng.next() >> 62) as u16;
+                Some(Ipv6Addr::new(0x2001, 0xdb8 + host, 0, 0, 0, 0, 0, 1).into())
+            }
+        })
+        .collect();
+    let ts: Vec<i64> = (0..500).collect();
+    let ts_buf = encode_ts_dod(&ts);
+    let (plain, dict) = (encode_ip_col(&ips), encode_dict_ip_col(&ips));
+    for range in [
+        "10.0.0.0/15",
+        "10.2.0.1",
+        "0.0.0.0/0",
+        "2001:db8::/31",
+        "2001:db9::1",
+        "::/0",
+    ] {
+        let range = IpRange::parse(range).unwrap();
+        let expected = ips[100..400]
+            .iter()
+            .flatten()
+            .filter(|&&ip| range.contains(ip));
+        let expected = expected.count() as u64;
+        assert!(expected > 0);
+        let count = count_ip_cidr_with_ts(&ts_buf, &plain, 500, 100, 400, range);
+        assert_eq!(count.unwrap(), expected);
+        let count = count_dict_ip_cidr_with_ts(&ts_buf, &dict, 500, 100, 400, range);
+        assert_eq!(count.unwrap(), expected);
     }
 }

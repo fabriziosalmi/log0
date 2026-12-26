@@ -743,3 +743,50 @@ fn only_known_statistics_are_accepted() {
     assert!(log0_core::parse_query("* | stats").is_err());
     assert!(log0_core::parse_query("* | stats avg(latency)").is_err());
 }
+
+/// Counting a range within a time window has a fast path.
+#[test]
+fn ip_ranges_of_both_families() {
+    let rows: Vec<String> = (0..3000)
+        .map(|i| {
+            let n = i % 1000;
+            let ip = match i % 3 {
+                0 => format!("10.0.{}.{}", n / 250, n % 250),
+                1 => format!("2001:db8::{:x}", n + 1),
+                _ => format!("2001:db9::{:x}", n + 1),
+            };
+            let ts = format!("2026-01-01T00:{:02}:{:02}Z", i / 60, i % 60);
+            format!(r#"{{"ts":"{ts}","client_ip":"{ip}"}}"#)
+        })
+        .collect();
+    let rows: Vec<&str> = rows.iter().map(String::as_str).collect();
+    let db = TestDb::with("ip-ranges", &rows);
+    for (range, expected) in [
+        ("10.0.0.0/8", 1000),
+        ("0.0.0.0/0", 1000),
+        ("::/0", 2000),
+        ("2001:db8::/31", 2000),
+        ("2001:db8::/32", 1000),
+        ("2001:DB9::/32", 1000),
+        ("2001:dba::/32", 0),
+        ("::ffff:0:0/96", 0),
+    ] {
+        assert_eq!(db.count(&format!("client_ip in {range}")), expected);
+        let window = "ts>=2026-01-01T00:00:00Z ts<2026-01-01T00:25:00Z";
+        let filter = format!("{window} client_ip in {range}");
+        assert_eq!(db.count(&filter), expected / 2, "{filter}");
+    }
+    for invalid in [
+        "2001:db8::/129",
+        "10.0.0.0/33",
+        "10.0.0.0/",
+        "10.0/8",
+        "::1/x",
+    ] {
+        let query = format!("client_ip in {invalid} | count");
+        let result = Database::open(&db.0)
+            .unwrap()
+            .execute_query(&query, QueryOptions::default());
+        assert!(result.is_err(), "{invalid}");
+    }
+}

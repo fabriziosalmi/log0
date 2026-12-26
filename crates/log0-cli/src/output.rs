@@ -61,13 +61,9 @@ pub fn write_query(
         }
         (OutputFormat::Table, QueryOutput::Histogram { total, buckets }) => {
             writeln!(out, "total: {total} ({} non-empty buckets)", buckets.len())?;
-            for (b, c) in buckets.iter().take(20) {
-                writeln!(out, "  {b}  {c}")?;
-            }
-            if buckets.len() > 20 {
-                writeln!(out, "  ... ({} more buckets)", buckets.len() - 20)?;
-            }
-            Ok(())
+            buckets
+                .iter()
+                .try_for_each(|(b, c)| writeln!(out, "  {b}  {c}"))
         }
     }
 }

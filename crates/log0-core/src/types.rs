@@ -4,6 +4,8 @@
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+use crate::skip_index::ZoneMap;
+
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CompressionCodec {
@@ -150,6 +152,58 @@ pub fn parse_canonical_ip(s: &str) -> Option<IpAddr> {
         return Some(IpAddr::V6(v6));
     }
     None
+}
+
+/// A range of addresses, such as `10.0.0.0/8` or `2001:db8::/32`. An IPv4 range has no IPv6
+/// address in it, and the other way around.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum IpRange {
+    V4 { net: u32, mask: u32 },
+    V6 { net: u128, mask: u128 },
+}
+
+impl IpRange {
+    /// Parses `<address>/<prefix length>`, or a single address. Bits after the prefix are ignored.
+    pub fn parse(s: &str) -> Option<Self> {
+        let (ip, len) = match s.split_once('/') {
+            Some((ip, len)) => (ip, Some(len.parse::<u32>().ok()?)),
+            None => (s, None),
+        };
+        Some(match ip.parse().ok()? {
+            IpAddr::V4(ip) => {
+                let host_bits = 32u32.checked_sub(len.unwrap_or(32))?;
+                let mask = u32::MAX.checked_shl(host_bits).unwrap_or(0);
+                let net = u32::from(ip) & mask;
+                Self::V4 { net, mask }
+            }
+            IpAddr::V6(ip) => {
+                let host_bits = 128u32.checked_sub(len.unwrap_or(128))?;
+                let mask = u128::MAX.checked_shl(host_bits).unwrap_or(0);
+                let net = u128::from(ip) & mask;
+                Self::V6 { net, mask }
+            }
+        })
+    }
+
+    #[inline]
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        match (self, ip) {
+            (Self::V4 { net, mask }, IpAddr::V4(ip)) => u32::from(ip) & mask == *net,
+            (Self::V6 { net, mask }, IpAddr::V6(ip)) => u128::from(ip) & mask == *net,
+            _ => false,
+        }
+    }
+
+    /// False only if no address of a block with this zone map is in the range.
+    pub fn may_match(&self, zone: &ZoneMap) -> bool {
+        match (self, zone) {
+            (Self::V4 { net, mask }, ZoneMap::Ipv4 { min, max, .. }) => {
+                *min <= (net | !mask) && *max >= *net
+            }
+            (Self::V6 { .. }, ZoneMap::Ipv4 { has_v6, .. }) => *has_v6,
+            _ => true,
+        }
+    }
 }
 
 /// Severity encoding for fixed envelope (`u8`). Case-insensitive; unrecognized names map to 0.

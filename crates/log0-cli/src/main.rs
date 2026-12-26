@@ -10,6 +10,7 @@ mod openobserve;
 mod output;
 mod peers;
 mod server;
+mod syslog;
 
 use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};

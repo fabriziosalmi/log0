@@ -1,14 +1,12 @@
 // SPDX-FileCopyrightText: 2026 Fabrizio Salmi <https://github.com/fabriziosalmi>
 // SPDX-License-Identifier: Apache-2.0
 
-use std::net::Ipv4Addr;
-
 use serde::{Deserialize, Serialize};
 
 use crate::query::{Database, QueryOptions, QueryStats};
 use crate::segment::SegmentError;
 use crate::time::{epoch_to_ns, format_rfc3339_ns, parse_rfc3339_ns};
-use crate::types::{ColumnType, parse_canonical_ip};
+use crate::types::{ColumnType, IpRange, parse_canonical_ip};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum CmpOp {
@@ -277,7 +275,7 @@ impl FilterParser<'_> {
         Ok(pred)
     }
 
-    /// `<field><op><value>`, `<field> [NOT] in <cidr>`, or `<field> [NOT] contains <text>`.
+    /// `<field><op><value>`, `<field> [NOT] in <range>`, or `<field> [NOT] contains <text>`.
     fn term(&mut self) -> Result<Predicate, SegmentError> {
         let Some(Token::Word(word)) = self.tokens.get(self.pos) else {
             return Err(SegmentError::Invalid("expected a filter term".into()));
@@ -553,27 +551,12 @@ fn cmp_pred(field: String, op: CmpOp, val: &str) -> Result<Predicate, SegmentErr
     }
 }
 
-/// Parses `a.b.c.d/len` into `(network, mask)`.
-pub(crate) fn parse_ipv4_cidr(cidr: &str) -> Result<(u32, u32), SegmentError> {
-    let bad = || {
+pub(crate) fn parse_ip_range(s: &str) -> Result<IpRange, SegmentError> {
+    IpRange::parse(s).ok_or_else(|| {
         SegmentError::Invalid(format!(
-            "invalid IPv4 range {cidr}: expected for example 10.0.0.0/8"
+            "invalid IP range {s}: expected for example 10.0.0.0/8 or 2001:db8::/32"
         ))
-    };
-    let (ip_s, pref_s) = cidr.split_once('/').ok_or_else(bad)?;
-    let ip: Ipv4Addr = ip_s.parse().map_err(|_| bad())?;
-    let prefix: u32 = pref_s.parse().map_err(|_| bad())?;
-    if prefix > 32 {
-        return Err(SegmentError::Invalid(format!(
-            "invalid IPv4 CIDR prefix /{prefix} (must be 0..=32)"
-        )));
-    }
-    let mask = if prefix == 0 {
-        0
-    } else {
-        !0u32 << (32 - prefix)
-    };
-    Ok((u32::from(ip) & mask, mask))
+    })
 }
 
 /// Physical layouts understood by the typed fast-path kernels.

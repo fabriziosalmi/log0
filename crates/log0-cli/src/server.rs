@@ -16,12 +16,11 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::prelude::{BASE64_STANDARD, Engine as _};
-use log0_core::types::severity_to_u8;
 use log0_core::wal::{self, Recovery};
 use log0_core::{
-    CellValue, CompactReport, CompressionCodec, DEFAULT_MAX_SPAN_NS, Database, IngestConfig,
-    MaintenanceLock, OutputStage, ParsedRow, QueryOptions, QueryOutput, QueryStats, SegmentError,
-    WalSync, lock_for_serving, parse_query,
+    CompactReport, CompressionCodec, DEFAULT_MAX_SPAN_NS, Database, IngestConfig, MaintenanceLock,
+    OutputStage, QueryOptions, QueryOutput, QueryStats, SegmentError, WalSync, lock_for_serving,
+    parse_query,
 };
 use serde::{Deserialize, Serialize};
 use tokio::net::{TcpListener, UdpSocket};
@@ -34,7 +33,7 @@ pub use crate::peers::PeerCall;
 use crate::peers::{
     PeerFailure, merge_query_outputs, normalize_peer_addr, prepare_fanout_query, query_peer_http,
 };
-use crate::{ingest, loki_api};
+use crate::{ingest, loki_api, syslog};
 use ingest::{Admission, MAX_BODY_BYTES};
 
 pub struct ServeConfig {
@@ -450,31 +449,6 @@ pub async fn run_federated(
     Ok(res)
 }
 
-fn parse_syslog_line(raw: &str) -> ParsedRow {
-    let mut severity = severity_to_u8("info");
-    let mut rest = raw.trim();
-    if let Some(after_lt) = rest.strip_prefix('<')
-        && let Some((pri_s, after_gt)) = after_lt.split_once('>')
-        && pri_s.bytes().all(|b| b.is_ascii_digit())
-        && let Some(pri) = pri_s.parse::<u8>().ok().filter(|&pri| pri < 192)
-    {
-        severity = match pri & 0x07 {
-            0..=2 => severity_to_u8("fatal"),
-            3 => severity_to_u8("error"),
-            4 => severity_to_u8("warn"),
-            5..=6 => severity_to_u8("info"),
-            _ => severity_to_u8("debug"),
-        };
-        rest = after_gt.trim();
-    }
-    ParsedRow {
-        ts_ns: now_ns(),
-        stream: "syslog/udp".to_string(),
-        severity,
-        fields: vec![("msg".to_string(), CellValue::Str(rest.to_string()))],
-    }
-}
-
 /// Stores syslog datagrams. Senders get no answer, so rows the server cannot store are lost.
 async fn receive_syslog(
     sock: UdpSocket,
@@ -496,7 +470,8 @@ async fn receive_syslog(
                     bytes += n;
                     let text = String::from_utf8_lossy(&buf[..n]);
                     let lines = text.lines().filter(|l| !l.trim().is_empty());
-                    for row in lines.map(parse_syslog_line) {
+                    let now = now_ns();
+                    for row in lines.map(|line| syslog::parse_line(line, now)) {
                         mem_bytes += row.mem_bytes();
                         rows.push(row);
                     }

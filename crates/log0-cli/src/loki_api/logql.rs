@@ -463,11 +463,8 @@ impl<'q> Parser<'q> {
             .ok_or_else(|| format!("expected an operator at: {}", self.here()))?;
         if self.eat_word("ip") {
             self.expect("(")?;
-            let mut cidr = self.string()?;
+            let cidr = self.string()?;
             self.expect(")")?;
-            if !cidr.contains('/') {
-                cidr.push_str("/32");
-            }
             let filter = Filter::Cidr(name, cidr);
             return match op {
                 BinOp::Eq => Ok(filter),

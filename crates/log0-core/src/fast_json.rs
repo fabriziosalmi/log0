@@ -68,7 +68,7 @@ fn scan_simple_str<'a>(s: &'a str, b: &[u8], i: &mut usize) -> Option<&'a str> {
 
 /// Auto-detecting log line parser:
 /// 1. Starts with `{` -> fast zero-`BTreeMap` NDJSON parser (with `serde_json` fallback).
-/// 2. Matches Nginx/Apache/Caddy Common/Combined Log Format -> structured fields (`client_ip`, `method`, `uri`, `status`, `bytes_sent`, `msg`).
+/// 2. Matches Nginx/Apache/Caddy Common/Combined Log Format -> structured fields (`client_ip`, `user`, `method`, `uri`, `status`, `bytes_sent`, `referer`, `user_agent`, `msg`).
 /// 3. Anything else (plain text / syslog) -> lossless `msg` with optional RFC3339 prefix and inferred severity.
 pub fn parse_log_line_auto(line: &str) -> Result<ParsedRow, SegmentError> {
     let trimmed = line.trim();
@@ -91,6 +91,23 @@ fn now_ns() -> i64 {
         .unwrap_or(0)
 }
 
+/// Splits `"text" rest`. A backslash escapes the character after it, and is kept.
+fn take_quoted(s: &str) -> Option<(&str, &str)> {
+    let s = s.trim_start().strip_prefix('"')?;
+    let mut escaped = false;
+    let end = s.bytes().position(|b| {
+        let end = b == b'"' && !escaped;
+        escaped = b == b'\\' && !escaped;
+        end
+    })?;
+    Some((&s[..end], &s[end + 1..]))
+}
+
+fn split_word(s: &str) -> (&str, &str) {
+    let s = s.trim_start();
+    s.split_at(s.find(char::is_whitespace).unwrap_or(s.len()))
+}
+
 /// Parses Nginx/Apache Combined/Common Log Format:
 /// `<ip> <ident> <user> [<ts>] "<method> <uri> <proto>" <status> <bytes>[ "<ref>" "<ua>"]`
 fn try_parse_clf(line: &str) -> Option<ParsedRow> {
@@ -102,17 +119,14 @@ fn try_parse_clf(line: &str) -> Option<ParsedRow> {
     let rb = rest[lb + 1..].find(']')? + lb + 1;
     let ts_ns = parse_clf_ns(&rest[lb + 1..rb]).unwrap_or_else(now_ns);
     let after_ts = rest[rb + 1..].trim_start();
-    let after_q1 = after_ts.strip_prefix('"')?;
-    let q2 = after_q1.find('"')?;
-    let req_line = &after_q1[..q2];
+    let (req_line, after_req) = take_quoted(after_ts)?;
+    // Scanners send anything, or nothing: such a request still has a status.
     let mut req_parts = req_line.split_whitespace();
-    let method = req_parts.next()?;
-    let uri = req_parts.next()?;
+    let request = req_parts.next().zip(req_parts.next());
 
-    let after_req = after_q1[q2 + 1..].trim_start();
-    let mut tail = after_req.split_whitespace();
-    let status: i64 = tail.next()?.parse().ok()?;
-    let bytes_str = tail.next().unwrap_or("0");
+    let (status, after_status) = split_word(after_req);
+    let status: i64 = status.parse().ok()?;
+    let (bytes_str, after_bytes) = split_word(after_status);
     let bytes_sent: i64 = bytes_str.parse().unwrap_or(0);
 
     let severity = if status >= 500 {
@@ -123,14 +137,28 @@ fn try_parse_clf(line: &str) -> Option<ParsedRow> {
         severity_to_u8("info")
     };
 
-    let fields = vec![
-        ("client_ip".to_string(), CellValue::Str(ip_str.to_string())),
-        ("method".to_string(), CellValue::Str(method.to_string())),
-        ("uri".to_string(), CellValue::Str(uri.to_string())),
-        ("status".to_string(), CellValue::Int64(status)),
-        ("bytes_sent".to_string(), CellValue::Int64(bytes_sent)),
-        ("msg".to_string(), CellValue::Str(line.to_string())),
-    ];
+    let text = |name: &str, value: &str| (name.to_string(), CellValue::Str(value.to_string()));
+    let mut fields = Vec::with_capacity(9);
+    fields.push(text("client_ip", ip_str));
+    if let Some((method, uri)) = request {
+        fields.push(text("method", method));
+        fields.push(text("uri", uri));
+    }
+    fields.push(("status".to_string(), CellValue::Int64(status)));
+    fields.push(("bytes_sent".to_string(), CellValue::Int64(bytes_sent)));
+    let user = rest[..lb].split_whitespace().nth(1);
+    let referer = take_quoted(after_bytes);
+    let user_agent = referer.and_then(|(_, rest)| take_quoted(rest));
+    for (name, value) in [
+        ("user", user),
+        ("referer", referer.map(|(value, _)| value)),
+        ("user_agent", user_agent.map(|(value, _)| value)),
+    ] {
+        if let Some(value) = value.filter(|v| !matches!(*v, "" | "-")) {
+            fields.push(text(name, value));
+        }
+    }
+    fields.push(text("msg", line));
 
     Some(ParsedRow {
         ts_ns,
@@ -495,6 +523,51 @@ mod tests {
         let general = field(&format!(r#"{{"{name}":{value},"e":"\n"}}"#), name);
         assert_eq!(fast, general, "{value}");
         fast
+    }
+
+    #[test]
+    fn access_logs() {
+        let parse = |tail: &str| {
+            let line = format!("2001:db8::7 - {tail}");
+            let row = parse_log_line_auto(&line).unwrap();
+            assert_eq!(row.stream, "access/clf", "{line}");
+            assert_eq!(row.ts_ns, 1_760_097_336_000_000_000, "{line}");
+            let fields = row.fields.into_iter().filter(|(k, _)| k != "msg");
+            let fields = fields.map(|(k, v)| format!("{k}={}", v.to_lossless_string()));
+            fields.collect::<Vec<_>>().join("|")
+        };
+        const T: &str = "[10/Oct/2025:13:55:36 +0200]";
+        for (tail, fields) in [
+            (
+                format!(r#"frank {T} "GET /a HTTP/1.1" 200 23 "http://r/" "Mozilla (X)" "x""#),
+                "method=GET|uri=/a|status=200|bytes_sent=23|user=frank|referer=http://r/|user_agent=Mozilla (X)",
+            ),
+            (
+                format!(r#"- {T} "GET /a HTTP/1.1" 304 -"#),
+                "method=GET|uri=/a|status=304|bytes_sent=0",
+            ),
+            (
+                format!(r#"- {T} "-" 408 0 "-" "-""#),
+                "status=408|bytes_sent=0",
+            ),
+            (format!(r#"- {T} "" 400 0"#), "status=400|bytes_sent=0"),
+            (
+                format!(r#"- {T} "\x16\x03\x01" 400 150 "-" "zgrab""#),
+                "status=400|bytes_sent=150|user_agent=zgrab",
+            ),
+            (
+                format!(r#"- {T} "GET /q\"x\\ HTTP/1.1" 404 1 "-" "a \"b\" c\\""#),
+                r#"method=GET|uri=/q\"x\\|status=404|bytes_sent=1|user_agent=a \"b\" c\\"#,
+            ),
+        ] {
+            assert_eq!(parse(&tail), format!("client_ip=2001:db8::7|{fields}"));
+        }
+        for other in [
+            r#"10.0.0.1 - - [x] "GET / HTTP/1.1"#,
+            r#"10.0.0.1 - - [x] "GET /" abc"#,
+        ] {
+            assert_eq!(parse_log_line_auto(other).unwrap().stream, "plain");
+        }
     }
 
     #[test]
