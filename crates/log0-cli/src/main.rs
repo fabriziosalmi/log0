@@ -7,20 +7,23 @@ mod ingest;
 mod loki_api;
 mod mcp;
 mod openobserve;
+mod output;
 mod peers;
 mod server;
 
 use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand, ValueEnum};
 use log0_core::{
     CompressionCodec, DEFAULT_MAX_SPAN_NS, Database, IngestConfig, IngestStats, Ingestor,
-    QueryOptions, QueryOutput, WalSync, archive_segments_to_s3, compact_segments, ingest_ndjson,
+    QueryOptions, WalSync, archive_segments_to_s3, compact_segments, ingest_ndjson,
     inspect_database, prune_before, ql::parse_duration_secs, time::parse_rfc3339_ns,
 };
+use output::{OutputFormat, to_stdout, write_inspect, write_query};
 
 /// Ingestion makes many small allocations on several threads, and is about twice as fast as with
 /// the allocator of glibc.
@@ -39,13 +42,6 @@ struct Cli {
 }
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
-enum OutputFormat {
-    Table,
-    Ndjson,
-    Csv,
-}
-
-#[derive(Copy, Clone, Debug, ValueEnum)]
 enum CodecArg {
     Zstd,
     Lz4,
@@ -60,18 +56,21 @@ enum WalSyncArg {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Ingest NDJSON logs (plain file, .zst, or '-' for stdin) into l0seg v2 segments
+    /// Ingest NDJSON, access, or plain-text logs (file, .zst, .gz, or '-' for stdin) into l0seg v2 segments
     Ingest {
-        /// Target database directory
+        /// Database directory, created if missing
         #[arg(long)]
         db: PathBuf,
-        /// Input file path (supports .ndjson, .zst, or '-' for stdin)
+        /// Input file path (plain, .zst, .gz, or '-' for stdin)
         input: String,
+        /// Compression of column data: zstd is smaller, lz4 is faster
         #[arg(long, value_enum, default_value_t = CodecArg::Zstd)]
         codec: CodecArg,
-        #[arg(long, default_value_t = 3)]
+        /// Compression level of zstd
+        #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(i32).range(1..=22))]
         zstd_level: i32,
-        #[arg(long, default_value_t = 262_144)]
+        /// Rows per segment
+        #[arg(long, default_value_t = 262_144, value_parser = parse_rows)]
         max_segment_rows: usize,
         /// With '-': store rows at most this many seconds after they are read
         #[arg(long, default_value_t = 5)]
@@ -84,6 +83,7 @@ enum Commands {
         db: PathBuf,
         /// Pipe query string, e.g. `msg~"upstream timed out" | count`
         query: String,
+        /// Output format. Rows are printed as NDJSON also with table
         #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
         format: OutputFormat,
         /// Print block pruning, decompression, byte read, and timing diagnostics to stderr
@@ -92,24 +92,31 @@ enum Commands {
     },
     /// Inspect segment inventory, compression ratios, template counts, and inferred schemas
     Inspect {
+        /// Database directory
         #[arg(long)]
         db: PathBuf,
+        /// Print the full report, with the columns of each segment, as JSON
         #[arg(long, default_value_t = false)]
         json: bool,
     },
     /// Merge local segments smaller than --target-rows into target-sized immutable segments
     Compact {
+        /// Database directory
         #[arg(long)]
         db: PathBuf,
-        #[arg(long, default_value_t = 1_048_576)]
+        /// Rows per merged segment, at most
+        #[arg(long, default_value_t = 1_048_576, value_parser = parse_rows)]
         target_rows: usize,
+        /// Compression of column data: zstd is smaller, lz4 is faster
         #[arg(long, value_enum, default_value_t = CodecArg::Zstd)]
         codec: CodecArg,
-        #[arg(long, default_value_t = 3)]
+        /// Compression level of zstd
+        #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(i32).range(1..=22))]
         zstd_level: i32,
     },
     /// Drop segments, S3 objects included, whose rows are all older than a cutoff
     Prune {
+        /// Database directory
         #[arg(long)]
         db: PathBuf,
         /// RFC3339 UTC timestamp cutoff (e.g. 2026-01-04T00:00:00Z)
@@ -125,19 +132,26 @@ enum Commands {
     },
     /// Run single-binary HTTP/OTLP/Syslog/Loki-push live ingestion and query daemon
     Serve {
+        /// Database directory
         #[arg(long)]
         db: PathBuf,
+        /// Address and port of the HTTP server
         #[arg(long, default_value = "127.0.0.1:9420")]
         listen: String,
+        /// Also receive syslog over UDP on this address, e.g. 127.0.0.1:5514
         #[arg(long)]
         syslog_udp: Option<String>,
+        /// Seconds until new rows become visible to queries, at most
         #[arg(long, default_value_t = 2)]
         flush_secs: u64,
-        #[arg(long, default_value_t = 262_144)]
+        /// Rows buffered in memory before they are written as a segment
+        #[arg(long, default_value_t = 262_144, value_parser = parse_rows)]
         max_buffer_rows: usize,
+        /// Compression of column data: zstd is smaller, lz4 is faster
         #[arg(long, value_enum, default_value_t = CodecArg::Zstd)]
         codec: CodecArg,
-        #[arg(long, default_value_t = 3)]
+        /// Compression level of zstd
+        #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(i32).range(1..=22))]
         zstd_level: i32,
         /// Auto-compaction check interval in seconds (0 disables background compaction)
         #[arg(long, default_value_t = 300)]
@@ -146,7 +160,7 @@ enum Commands {
         #[arg(long, default_value_t = 8)]
         compact_min_segments: usize,
         /// Target rows per compacted segment
-        #[arg(long, default_value_t = 1_048_576)]
+        #[arg(long, default_value_t = 1_048_576, value_parser = parse_rows)]
         compact_target_rows: usize,
         /// Optional comma-separated list of peer log0 serve endpoints for stateless fan-out queries
         #[arg(long, value_delimiter = ',')]
@@ -157,8 +171,8 @@ enum Commands {
         /// Fail federated queries with HTTP 502 if any peer is unreachable (default: explicit partial=true)
         #[arg(long, default_value_t = false)]
         peer_strict: bool,
-        /// Optional bearer token protecting all HTTP routes except /health (also reads LOG0_AUTH_TOKEN env)
-        #[arg(long, env = "LOG0_AUTH_TOKEN")]
+        /// Optional bearer token protecting all HTTP routes except /health
+        #[arg(long, env = "LOG0_AUTH_TOKEN", hide_env_values = true)]
         auth_token: Option<String>,
         /// When an ingestion request is acknowledged: once its rows are on stable storage (always),
         /// in the OS cache (os: lost on power failure), or only in memory (off: lost on any crash)
@@ -170,14 +184,20 @@ enum Commands {
     },
     /// Offload immutable segment data.l0b files to S3 cold storage (keeping manifest.json + index.l0i local)
     Archive {
+        /// Database directory
         #[arg(long)]
         db: PathBuf,
+        /// S3 endpoint, e.g. http://127.0.0.1:3900. The credentials are read from
+        /// LOG0_S3_ACCESS_KEY_ID and LOG0_S3_SECRET_ACCESS_KEY
         #[arg(long)]
         s3_endpoint: String,
+        /// Bucket, which must exist
         #[arg(long)]
         s3_bucket: String,
+        /// Region used to sign requests
         #[arg(long, default_value = "garage")]
         s3_region: String,
+        /// Prefix of the object keys
         #[arg(long, default_value = "segments")]
         s3_prefix: String,
         /// Keep the N most recent segments on local NVMe
@@ -186,22 +206,29 @@ enum Commands {
     },
     /// Export logs from a local log0 DB into OpenObserve via POST /api/{org}/{stream}/_multi (zstd + Basic Auth)
     Export {
+        /// Database directory
         #[arg(long)]
         db: PathBuf,
+        /// OpenObserve address, e.g. http://127.0.0.1:5080. The credentials are read from
+        /// OPENOBSERVE_USER and OPENOBSERVE_PASSWORD
         #[arg(long)]
         openobserve_url: String,
+        /// OpenObserve organization
         #[arg(long, default_value = "default")]
         org: String,
+        /// OpenObserve stream to write to
         #[arg(long, default_value = "log0")]
         stream: String,
         /// Optional log0 filter expression (e.g. 'severity=error'); exports entire DB when omitted
         #[arg(long)]
         query: Option<String>,
-        #[arg(long, default_value_t = 4096)]
+        /// Rows per request
+        #[arg(long, default_value_t = 4096, value_parser = parse_rows)]
         batch_rows: usize,
     },
     /// Run native stdio MCP server exposing log0_inspect, log0_templates, and log0_query to AI agents
     Mcp {
+        /// Database directory
         #[arg(long)]
         db: PathBuf,
     },
@@ -213,12 +240,20 @@ fn parse_duration(s: &str) -> Result<Duration, String> {
         .map_err(|e| e.to_string())
 }
 
-/// Quotes a CSV field when needed (RFC 4180).
-fn csv_field(s: &str) -> std::borrow::Cow<'_, str> {
-    if s.contains([',', '"', '\n', '\r']) {
-        format!("\"{}\"", s.replace('"', "\"\"")).into()
-    } else {
-        s.into()
+/// A number of rows. With 0, every row would become a segment of its own.
+fn parse_rows(s: &str) -> Result<usize, String> {
+    match s.parse() {
+        Ok(0) => Err("must be at least 1".into()),
+        Ok(n) => Ok(n),
+        Err(e) => Err(format!("{e}")),
+    }
+}
+
+/// Fails with the path, which I/O errors do not tell.
+fn check_db(db: &Path) -> Result<(), String> {
+    match std::fs::read_dir(db) {
+        Ok(_) => Ok(()),
+        Err(e) => Err(format!("cannot open the database {}: {e}", db.display())),
     }
 }
 
@@ -304,10 +339,28 @@ fn ingest_stdin(
     }
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let cli = Cli::parse();
+fn main() -> ExitCode {
+    match run(Cli::parse().command) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
 
-    match cli.command {
+fn run(command: Commands) -> Result<(), Box<dyn std::error::Error>> {
+    match &command {
+        Commands::Query { db, .. }
+        | Commands::Inspect { db, .. }
+        | Commands::Compact { db, .. }
+        | Commands::Prune { db, .. }
+        | Commands::Archive { db, .. }
+        | Commands::Export { db, .. } => check_db(db)?,
+        // These create it, or wait for it.
+        Commands::Ingest { .. } | Commands::Serve { .. } | Commands::Mcp { .. } => {}
+    }
+    match command {
         Commands::Ingest {
             db,
             input,
@@ -329,7 +382,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let stats = if input == "-" {
                 ingest_stdin(&db, &cfg, Duration::from_secs(flush_secs.max(1)))?
             } else {
-                ingest_ndjson(std::path::Path::new(&input), &db, &cfg)?
+                std::fs::File::open(&input).map_err(|e| format!("cannot open {input}: {e}"))?;
+                ingest_ndjson(Path::new(&input), &db, &cfg)?
             };
             let elapsed = t0.elapsed().as_secs_f64();
             let raw_mib = (stats.raw_bytes_read as f64) / (1024.0 * 1024.0);
@@ -366,68 +420,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let (output, stats) = database.execute_query(&query, QueryOptions::default())?;
             let q_ms = t_q.elapsed().as_secs_f64() * 1000.0;
 
-            match format {
-                OutputFormat::Ndjson => match &output {
-                    QueryOutput::Series { .. } => unreachable!("not in the query language"),
-                    QueryOutput::Rows { rows } => {
-                        for r in rows {
-                            println!("{}", serde_json::to_string(r)?);
-                        }
-                    }
-                    other => println!("{}", serde_json::to_string(other)?),
-                },
-                OutputFormat::Csv => match &output {
-                    QueryOutput::Count { count } => {
-                        println!("count");
-                        println!("{count}");
-                    }
-                    QueryOutput::TopK { entries } => {
-                        println!("key,count");
-                        for (k, c) in entries {
-                            println!("{},{c}", csv_field(k));
-                        }
-                    }
-                    QueryOutput::Histogram { buckets, .. } => {
-                        println!("bucket,count");
-                        for (b, c) in buckets {
-                            println!("{b},{c}");
-                        }
-                    }
-                    QueryOutput::Series { .. } => unreachable!("not in the query language"),
-                    QueryOutput::Rows { rows } => {
-                        for r in rows {
-                            println!("{}", serde_json::to_string(r)?);
-                        }
-                    }
-                },
-                OutputFormat::Table => match &output {
-                    QueryOutput::Count { count } => {
-                        println!("count: {count}");
-                    }
-                    QueryOutput::TopK { entries } => {
-                        println!("{:<40} {:>10}", "key", "count");
-                        println!("{}", "-".repeat(52));
-                        for (k, c) in entries {
-                            println!("{:<40} {:>10}", k, c);
-                        }
-                    }
-                    QueryOutput::Histogram { total, buckets } => {
-                        println!("total: {total} ({} non-empty buckets)", buckets.len());
-                        for (b, c) in buckets.iter().take(20) {
-                            println!("  {b}  {c}");
-                        }
-                        if buckets.len() > 20 {
-                            println!("  ... ({} more buckets)", buckets.len() - 20);
-                        }
-                    }
-                    QueryOutput::Series { .. } => unreachable!("not in the query language"),
-                    QueryOutput::Rows { rows } => {
-                        for r in rows {
-                            println!("{}", serde_json::to_string(r)?);
-                        }
-                    }
-                },
-            }
+            to_stdout(|out| write_query(out, &output, format))?;
 
             if explain {
                 let skip_pct = if stats.blocks_total > 0 {
@@ -449,34 +442,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Commands::Inspect { db, json } => {
             let report = inspect_database(&db)?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
-            } else {
-                println!(
-                    "log0 db: {} segments | {} rows | {:.2} MiB ({:.2} B/row)",
-                    report.total_segments,
-                    report.total_rows,
-                    (report.total_disk_bytes as f64) / (1024.0 * 1024.0),
-                    report.bytes_per_row
-                );
-                for s in &report.segments {
-                    println!(
-                        "  {} | rows={} | blks={} | {:.2} MiB ({:.2} B/row) | streams={} | templates={} | {} .. {}",
-                        s.name,
-                        s.rows,
-                        s.blocks,
-                        (s.disk_bytes as f64) / (1024.0 * 1024.0),
-                        s.bytes_per_row,
-                        s.streams,
-                        s.templates,
-                        s.min_ts,
-                        s.max_ts
-                    );
-                }
-                for e in &report.unreadable {
-                    println!("  UNREADABLE {e}");
-                }
-            }
+            to_stdout(|out| match json {
+                true => writeln!(out, "{}", serde_json::to_string_pretty(&report)?),
+                false => write_inspect(out, &report),
+            })?;
         }
         Commands::Compact {
             db,

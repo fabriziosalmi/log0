@@ -4,6 +4,22 @@ All notable changes to `log0` are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- Pipe stages and arguments that a query cannot use are an error. They were ignored, which gave the answer to another question: `* | topk 5 uri | limit 2` returned rows, and `* | count by uri` the total. `log0 export --query` ignored every stage, and exported all matching rows.
+- `log0 serve --help` printed the value of `LOG0_AUTH_TOKEN`.
+- `log0 query --format csv` printed rows as JSON. They are now CSV, with a column for each field.
+- `log0 query ... | head` ended with a panic.
+- `--max-segment-rows 0` and similar options wrote a segment for each row. They are now rejected, like levels of zstd outside 1-22.
+- Error messages are plain text instead of Rust structures, and name the file, database, or address that they are about.
+- `LICENSE` is the official text of Apache-2.0, which GitHub and license scanners recognize. It was abridged in places. `NOTICE` is now in the release archives, and both files are in the images.
+
+### Changed
+- `/insert/ndjson` and `/internal/flush` send their JSON as `application/json`, and a 401 has a `WWW-Authenticate` header.
+- `/metrics` has a description of each metric.
+- The example Compose stacks are reachable from the same machine only.
+- The Helm chart meets the "restricted" Pod Security Standard, and does not mount a service account token.
+- Every option has a description in `--help`.
+
 ## [1.2.0] - 2026-12-25
 
 Databases of versions 1.0.0 and 1.1.0 work as they are, and so does the write-ahead log that a crash of 1.1.0 leaves behind. The opposite does not hold: if you go back to 1.1.0, stop the server cleanly first. Otherwise 1.1.0 sets the new log aside as damaged, without deleting it.
@@ -122,3 +138,8 @@ Initial public release of `log0`: a single-node, NVMe-first, log-shaped data sea
 - Edge-to-central OpenObserve export (`log0 export`): streams full or filtered local DBs to OpenObserve `POST /api/{org}/{stream}/_multi` with `zstd` compression and Basic Auth from environment variables (verified live against `public.ecr.aws/zinclabs/openobserve:latest`).
 - Native stdio MCP server (`log0 mcp`) exposing `log0_inspect`, `log0_templates`, and `log0_query` over JSON-RPC 2.0.
 - Drop-in adoption assets: one-command Grafana + `log0` Docker Compose stack (`examples/grafana-stack/`), shipper recipes (`examples/shippers/` for Vector, Fluent Bit, OTel Collector, Caddy, rsyslog), distroless non-root `Dockerfile`, hardened `systemd` unit, minimal Helm chart, Homebrew formula, and multi-platform release workflow.
+
+[Unreleased]: https://github.com/fabriziosalmi/log0/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/fabriziosalmi/log0/compare/v1.1.0...v1.2.0
+[1.1.0]: https://github.com/fabriziosalmi/log0/compare/v1.0.0...v1.1.0
+[1.0.0]: https://github.com/fabriziosalmi/log0/releases/tag/v1.0.0

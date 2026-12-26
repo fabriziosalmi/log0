@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use log0_core::time::parse_rfc3339_ns;
-use log0_core::{Database, parse_query};
+use log0_core::{Database, parse_query, split_pipeline};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -165,6 +165,9 @@ pub fn export_to_openobserve(
     };
 
     let filters = match query_filter {
+        Some(q) if split_pipeline(q)?.len() > 1 => {
+            return Err("--query takes only a filter here, without pipe stages".into());
+        }
         Some(q) => parse_query(q)?.filters,
         None => Vec::new(),
     };

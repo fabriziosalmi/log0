@@ -5,7 +5,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
@@ -85,54 +85,101 @@ async fn health() -> &'static str {
     "ok\n"
 }
 
-async fn metrics_handler(State(state): State<Arc<AppState>>) -> String {
+async fn metrics_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let db = state.store.snapshot();
-    format!(
-        "# TYPE log0_ingested_rows_total counter\n\
-         log0_ingested_rows_total {}\n\
-         # TYPE log0_ingested_bytes_total counter\n\
-         log0_ingested_bytes_total {}\n\
-         # TYPE log0_flushed_segments_total counter\n\
-         log0_flushed_segments_total {}\n\
-         # TYPE log0_compactions_total counter\n\
-         log0_compactions_total {}\n\
-         # TYPE log0_segments_active gauge\n\
-         log0_segments_active {}\n\
-         # TYPE log0_segments_unreadable gauge\n\
-         log0_segments_unreadable {}\n\
-         # TYPE log0_queries_total counter\n\
-         log0_queries_total {}\n\
-         # TYPE log0_query_blocks_scanned_total counter\n\
-         log0_query_blocks_scanned_total {}\n\
-         # TYPE log0_query_blocks_pruned_total counter\n\
-         log0_query_blocks_pruned_total {}\n\
-         # TYPE log0_flush_errors_total counter\n\
-         log0_flush_errors_total {}\n\
-         # TYPE log0_compact_errors_total counter\n\
-         log0_compact_errors_total {}\n\
-         # TYPE log0_peer_errors_total counter\n\
-         log0_peer_errors_total {}\n\
-         # TYPE log0_wal_errors_total counter\n\
-         log0_wal_errors_total {}\n\
-         # TYPE log0_rejected_rows_total counter\n\
-         log0_rejected_rows_total {}\n\
-         # TYPE log0_buffered_rows gauge\n\
-         log0_buffered_rows {}\n",
-        state.metrics.ingested_rows.load(Ordering::Relaxed),
-        state.metrics.ingested_bytes.load(Ordering::Relaxed),
-        state.metrics.flushed_segments.load(Ordering::Relaxed),
-        state.metrics.compactions_total.load(Ordering::Relaxed),
-        db.segments.len(),
-        db.unreadable.len(),
-        state.metrics.queries_total.load(Ordering::Relaxed),
-        state.metrics.blocks_scanned.load(Ordering::Relaxed),
-        state.metrics.blocks_pruned.load(Ordering::Relaxed),
-        state.metrics.flush_errors.load(Ordering::Relaxed),
-        state.metrics.compact_errors.load(Ordering::Relaxed),
-        state.metrics.peer_errors.load(Ordering::Relaxed),
-        state.metrics.wal_errors.load(Ordering::Relaxed),
-        state.metrics.rejected_rows.load(Ordering::Relaxed),
-        state.metrics.buffered_rows.load(Ordering::Relaxed),
+    let m = &state.metrics;
+    let get = |value: &AtomicU64| value.load(Ordering::Relaxed);
+    let metrics: [(&str, &str, u64); 15] = [
+        (
+            "log0_ingested_rows_total",
+            "Rows accepted for storage.",
+            get(&m.ingested_rows),
+        ),
+        (
+            "log0_ingested_bytes_total",
+            "Bytes of accepted requests, once decompressed.",
+            get(&m.ingested_bytes),
+        ),
+        (
+            "log0_flushed_segments_total",
+            "Segments written from the buffer.",
+            get(&m.flushed_segments),
+        ),
+        (
+            "log0_compactions_total",
+            "Compactions that merged segments.",
+            get(&m.compactions_total),
+        ),
+        (
+            "log0_segments_active",
+            "Segments that queries read.",
+            db.segments.len() as u64,
+        ),
+        (
+            "log0_segments_unreadable",
+            "Damaged segments, whose rows are missing from results.",
+            db.unreadable.len() as u64,
+        ),
+        (
+            "log0_queries_total",
+            "Queries executed.",
+            get(&m.queries_total),
+        ),
+        (
+            "log0_query_blocks_scanned_total",
+            "Blocks read by queries.",
+            get(&m.blocks_scanned),
+        ),
+        (
+            "log0_query_blocks_pruned_total",
+            "Blocks that queries skipped thanks to indexes.",
+            get(&m.blocks_pruned),
+        ),
+        (
+            "log0_flush_errors_total",
+            "Failed attempts to write a segment.",
+            get(&m.flush_errors),
+        ),
+        (
+            "log0_compact_errors_total",
+            "Failed compactions.",
+            get(&m.compact_errors),
+        ),
+        (
+            "log0_peer_errors_total",
+            "Failed queries to peers.",
+            get(&m.peer_errors),
+        ),
+        (
+            "log0_wal_errors_total",
+            "Failed writes to the write-ahead log.",
+            get(&m.wal_errors),
+        ),
+        (
+            "log0_rejected_rows_total",
+            "Rows that could not be stored.",
+            get(&m.rejected_rows),
+        ),
+        (
+            "log0_buffered_rows",
+            "Rows accepted but not in a segment yet.",
+            get(&m.buffered_rows),
+        ),
+    ];
+    let mut text = String::new();
+    for (name, help, value) in metrics {
+        let kind = match name.ends_with("_total") {
+            true => "counter",
+            false => "gauge",
+        };
+        text += &format!("# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {value}\n");
+    }
+    (
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        text,
     )
 }
 
@@ -178,7 +225,11 @@ async fn bearer_auth_middleware(
     }
     match auth_secret(req.headers()) {
         Some(tok) if constant_time_eq(tok.as_bytes(), expected.as_bytes()) => next.run(req).await,
-        _ => (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response(),
+        _ => {
+            // Required with a 401 (RFC 9110).
+            let challenge = [(header::WWW_AUTHENTICATE, "Bearer realm=\"log0\"")];
+            (StatusCode::UNAUTHORIZED, challenge, "unauthorized\n").into_response()
+        }
     }
 }
 
@@ -192,9 +243,9 @@ async fn flush_buffer(state: &AppState) -> Result<usize, HttpError> {
 
 async fn flush_handler(
     State(state): State<Arc<AppState>>,
-) -> Result<(StatusCode, String), HttpError> {
+) -> Result<Json<serde_json::Value>, HttpError> {
     let flushed = flush_buffer(&state).await?;
-    Ok((StatusCode::OK, format!("{{\"flushed_rows\":{flushed}}}\n")))
+    Ok(Json(serde_json::json!({ "flushed_rows": flushed })))
 }
 
 async fn compact_handler(
@@ -517,7 +568,9 @@ pub fn run_serve(cfg: ServeConfig) -> Result<(), Box<dyn std::error::Error>> {
         let admission = Arc::new(Admission::new());
         let mut syslog_task = None;
         if let Some(udp_addr) = cfg.syslog_udp {
-            let sock = UdpSocket::bind(&udp_addr).await?;
+            let sock = UdpSocket::bind(&udp_addr)
+                .await
+                .map_err(|e| format!("cannot receive syslog on {udp_addr}: {e}"))?;
             println!("[log0 serve] syslog UDP listening on {udp_addr}");
             syslog_task = Some(tokio::spawn(receive_syslog(
                 sock,
@@ -591,7 +644,9 @@ pub fn run_serve(cfg: ServeConfig) -> Result<(), Box<dyn std::error::Error>> {
             .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
             .with_state(state);
 
-        let listener = TcpListener::bind(&cfg.listen_addr).await?;
+        let listener = TcpListener::bind(&cfg.listen_addr)
+            .await
+            .map_err(|e| format!("cannot listen on {}: {e}", cfg.listen_addr))?;
         println!(
             "[log0 serve] HTTP listening on {} | db={} | peers={} | auth={}",
             cfg.listen_addr,

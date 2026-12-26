@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 readme.workspace = true
-description = "Core l0seg v1 columnar log storage format, adaptive typed encoders, and streaming ingestion for log0"
+description = "Core l0seg v2 columnar log storage format, adaptive typed encoders, and streaming ingestion for log0"
 
 [dependencies]
 crc32fast = "1.4"

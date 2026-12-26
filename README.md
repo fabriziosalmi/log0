@@ -40,7 +40,7 @@ Open `http://127.0.0.1:3000`. Grafana comes pre-configured with `log0` as a Loki
 ### Option 2: Search Existing Log Files (faster than `zgrep` / `ripgrep`)
 
 ```bash
-# 1. Index a raw or compressed log file once (~600k lines/sec)
+# 1. Index a plain, .zst, or .gz log file once (~600k lines/sec)
 log0 ingest --db ./ir-db /var/log/caddy/access.log.zst
 
 # 2. Search in milliseconds (50x - 1000x faster than rg / rg -z)
@@ -86,6 +86,8 @@ msg~"timed out" NOT client_ip in 10.0.0.0/8        # phrases, CIDR ranges, negat
 status!=200 ts>=2026-01-01T00:00:00Z | topk 10 uri # then: count, topk, histogram 5m, limit 50
 ```
 
+A query has at most one stage after the filter. `log0 query --format csv` or `ndjson` gives output for other programs.
+
 A negated term matches exactly the rows that the term does not, including those without the field.
 
 Grafana and `logcli` use LogQL. `log0` supports stream selectors, line filters, label filters, `| json` and `| logfmt` (fields are extracted when rows arrive), `count_over_time`, `rate`, aggregations, and arithmetic. It answers with an error to what it does not support, such as `| line_format`, `| unwrap`, or live tailing. Every field can be used as a label.
@@ -117,8 +119,11 @@ Download the latest release tarball and `SHA256SUMS.txt` from [GitHub Releases](
 ### Docker (Distroless, Non-Root, ~55 MB)
 
 ```bash
-docker run --rm -p 9420:9420 -p 5514:5514/udp -v log0-data:/data ghcr.io/fabriziosalmi/log0:1.2.0
+docker run --rm -p 127.0.0.1:9420:9420 -p 127.0.0.1:5514:5514/udp \
+  -v log0-data:/data ghcr.io/fabriziosalmi/log0:1.2.0
 ```
+
+This is reachable from the same machine only. To open it to the network, remove `127.0.0.1:` and set a token with `-e LOG0_AUTH_TOKEN=...`.
 
 The image holds the binaries of the release, for `amd64` and `arm64`. To build it from source, use `docker build -t log0:local .`
 

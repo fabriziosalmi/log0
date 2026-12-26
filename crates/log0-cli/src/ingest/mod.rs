@@ -57,7 +57,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/loki/api/v1/push", post(loki::push_handler))
 }
 
-/// Limit on the decompressed size of a request body, against decompression bombs.
+/// Whether the `Content-Type` contains `what`, given in lowercase.
 fn content_type_has(headers: &HeaderMap, what: &str) -> bool {
     headers
         .get(header::CONTENT_TYPE)
@@ -195,7 +195,7 @@ async fn insert_ndjson_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     body: Body,
-) -> Result<(StatusCode, String), HttpError> {
+) -> Result<Json<Value>, HttpError> {
     let count = submit(&state, &headers, body, move |decoded, budget| {
         String::from_utf8_lossy(decoded)
             .par_lines()
@@ -209,7 +209,7 @@ async fn insert_ndjson_handler(
     })
     .await?;
 
-    Ok((StatusCode::OK, format!("{{\"ingested\":{count}}}\n")))
+    Ok(Json(serde_json::json!({ "ingested": count })))
 }
 
 /// OpenObserve-compatible JSON array ingestion (`POST /api/{org}/{stream}/_json`).
