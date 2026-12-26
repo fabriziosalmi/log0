@@ -27,9 +27,11 @@ const LOSE_RESPONSE: usize = 1;
 const DOWN: usize = 2;
 /// Reads the request, then closes the connection.
 const NO_RESPONSE: usize = 3;
+/// Answers one request per connection, without saying so.
+const CLOSE: usize = 4;
 
-trait Stream: Read + Write {}
-impl<T: Read + Write> Stream for T {}
+trait Stream: Read + Write + Send {}
+impl<T: Read + Write + Send> Stream for T {}
 
 #[derive(Default)]
 struct FakeS3 {
@@ -51,8 +53,7 @@ impl FakeS3 {
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 server.connections.fetch_add(1, Ordering::SeqCst);
-                let mode = server.mode.load(Ordering::SeqCst);
-                if mode == DOWN {
+                if server.mode.load(Ordering::SeqCst) == DOWN {
                     continue;
                 }
                 let stream: Box<dyn Stream> = match &tls {
@@ -62,61 +63,66 @@ impl FakeS3 {
                         Box::new(StreamOwned::new(tls, stream.unwrap()))
                     }
                 };
-                let mut reader = BufReader::new(stream);
-                let mut head = Vec::new();
-                loop {
-                    let mut line = String::new();
-                    // Fails if the client does not trust the certificate.
-                    if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
-                        break;
-                    }
-                    head.push(line.trim().to_ascii_lowercase());
-                }
-                if head.is_empty() {
-                    continue;
-                }
-                let header = |name: &str| head.iter().find_map(|l| l.strip_prefix(name));
-                let len = header("content-length: ").map_or(0, |v| v.parse().unwrap());
-                let mut body = vec![0; len];
-                reader.read_exact(&mut body).unwrap();
-                if mode == NO_RESPONSE {
-                    continue;
-                }
-                let mut request = head[0].split(' ');
-                let (method, path) = (request.next().unwrap(), request.next().unwrap());
-                let mut objects = server.objects.lock().unwrap();
-                let content = match method {
-                    "put" => {
-                        objects.insert(path.to_string(), body);
-                        Vec::new()
-                    }
-                    "delete" => {
-                        objects.remove(path);
-                        Vec::new()
-                    }
-                    _ => {
-                        let range = header("range: bytes=").unwrap();
-                        let (from, to) = range.split_once('-').unwrap();
-                        let (from, to): (usize, usize) =
-                            (from.parse().unwrap(), to.parse().unwrap());
-                        objects[path][from..=to].to_vec()
-                    }
-                };
-                if mode == LOSE_RESPONSE {
-                    continue;
-                }
-                let mut stream = reader.into_inner();
-                let status = if method == "get" { 206 } else { 200 };
-                let head = format!(
-                    "HTTP/1.1 {status} OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    content.len()
-                );
-                stream.write_all(head.as_bytes()).unwrap();
-                stream.write_all(&content).unwrap();
-                stream.flush().unwrap();
+                let server = server.clone();
+                std::thread::spawn(move || {
+                    let mut connection = BufReader::new(stream);
+                    while server.answer(&mut connection).is_some() {}
+                });
             }
         });
         (s3, endpoint)
+    }
+
+    /// `None` if the connection is to be closed.
+    fn answer(&self, connection: &mut BufReader<Box<dyn Stream>>) -> Option<()> {
+        let mut head = Vec::new();
+        loop {
+            let mut line = String::new();
+            // Fails if the client does not trust the certificate, or is gone.
+            connection.read_line(&mut line).ok()?;
+            if line.trim().is_empty() {
+                break;
+            }
+            head.push(line.trim().to_ascii_lowercase());
+        }
+        let header = |name: &str| head.iter().find_map(|l| l.strip_prefix(name));
+        let len = header("content-length: ").map_or(0, |v| v.parse().unwrap());
+        let mut body = vec![0; len];
+        connection.read_exact(&mut body).unwrap();
+        let mode = self.mode.load(Ordering::SeqCst);
+        if matches!(mode, DOWN | NO_RESPONSE) {
+            return None;
+        }
+        let mut request = head.first()?.split(' ');
+        let (method, path) = (request.next().unwrap(), request.next().unwrap());
+        let mut objects = self.objects.lock().unwrap();
+        let content = match method {
+            "put" => {
+                objects.insert(path.to_string(), body);
+                Vec::new()
+            }
+            "delete" => {
+                objects.remove(path);
+                Vec::new()
+            }
+            _ => {
+                let range = header("range: bytes=").unwrap();
+                let (from, to) = range.split_once('-').unwrap();
+                let (from, to): (usize, usize) = (from.parse().unwrap(), to.parse().unwrap());
+                objects[path][from..=to].to_vec()
+            }
+        };
+        if mode == LOSE_RESPONSE {
+            return None;
+        }
+        let status = if method == "get" { 206 } else { 200 };
+        let length = content.len();
+        let head = format!("HTTP/1.1 {status} OK\r\nContent-Length: {length}\r\n\r\n");
+        let stream = connection.get_mut();
+        stream.write_all(head.as_bytes()).unwrap();
+        stream.write_all(&content).unwrap();
+        stream.flush().unwrap();
+        (mode != CLOSE).then_some(())
     }
 
     fn count(&self) -> usize {
@@ -262,9 +268,17 @@ fn archive_over_https() {
     assert!(error.contains("TLS with https://127.0.0.1"), "{error}");
     assert_eq!((s3.count(), db.count()), (0, 2));
 
+    // One connection is enough for all requests that follow each other.
+    let before = s3.connections.load(Ordering::SeqCst);
     archive_segments_to_s3(&db.0, &endpoint, "r", "b", "p", 0).unwrap();
     assert!(db.files("data.l0b").is_empty());
+    assert_eq!(s3.connections.load(Ordering::SeqCst) - before, 1);
     assert_eq!((s3.count(), db.count()), (2, 2));
+    // The server closes connections that the client keeps for later.
+    s3.set(CLOSE);
+    for _ in 0..3 {
+        assert_eq!(db.count(), 2);
+    }
     let rep = prune_before(&db.0, i64::MAX).unwrap();
     assert_eq!((rep.s3_deletes_pending, s3.count()), (0, 0));
     std::fs::remove_file(certificates).unwrap();

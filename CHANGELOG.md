@@ -25,6 +25,7 @@ All notable changes to `log0` are documented in this file.
 - `LICENSE` is the official text of Apache-2.0, which GitHub and license scanners recognize. It was abridged in places. `NOTICE` is now in the release archives, and both files are in the images.
 
 ### Changed
+- Requests to S3 use open connections again. Each used to open its own. With a simulated round trip of 20 ms, a query with 18 requests takes 134 ms instead of 389 over HTTPS, and 133 instead of 257 over HTTP.
 - `/insert/ndjson` and `/internal/flush` send their JSON as `application/json`, and a 401 has a `WWW-Authenticate` header.
 - `/metrics` has a description of each metric.
 - The example Compose stacks are reachable from the same machine only.

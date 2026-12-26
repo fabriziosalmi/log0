@@ -1,13 +1,13 @@
 // SPDX-FileCopyrightText: 2026 Fabrizio Salmi <https://github.com/fabriziosalmi>
 // SPDX-License-Identifier: Apache-2.0
 
-//! A minimal HTTP/1.1 client, with or without TLS: one request per connection, no redirects.
+//! A minimal HTTP/1.1 client, with or without TLS. It does not follow redirects.
 
 use std::fmt;
-use std::io::{self, ErrorKind, Read, Write};
+use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
@@ -130,64 +130,172 @@ pub struct Response {
     pub body: Vec<u8>,
 }
 
+/// How the end of a response is known.
+#[derive(PartialEq)]
+enum End {
+    /// From the response, after which the server accepts another request.
+    KeepsOpen,
+    /// From the response.
+    Closes,
+    /// The server closes the connection.
+    IsClose,
+}
+
+fn invalid(what: &str) -> io::Error {
+    io::Error::new(ErrorKind::InvalidData, what.to_string())
+}
+
 impl Response {
     /// Parses everything received on a connection. `closed_cleanly` is false if TLS cannot tell
     /// the end of the response from a lost connection.
     ///
     /// Errors are of kind `InvalidData`.
     pub fn parse(raw: &[u8], closed_cleanly: bool) -> io::Result<Self> {
-        let bad = |what: &str| io::Error::new(ErrorKind::InvalidData, what.to_string());
-        let header_end = raw
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .ok_or_else(|| bad("malformed HTTP response"))?;
-        let head = String::from_utf8_lossy(&raw[..header_end]);
-        let mut lines = head.lines();
-        let status = lines
-            .next()
+        let (response, end) = Self::read(&mut &raw[..], raw.len() as u64)?;
+        if end == End::IsClose && !closed_cleanly {
+            return Err(invalid("incomplete HTTP response"));
+        }
+        Ok(response)
+    }
+
+    /// Reads one response, and nothing after it.
+    ///
+    /// Errors are of kind `InvalidData`, unless it is the connection that fails.
+    fn read(reader: &mut impl BufRead, max_body_bytes: u64) -> io::Result<(Self, End)> {
+        Self::read_framed(reader, max_body_bytes).map_err(|e| match e.kind() {
+            ErrorKind::UnexpectedEof => invalid("incomplete HTTP response"),
+            _ => e,
+        })
+    }
+
+    fn read_framed(reader: &mut impl BufRead, max_body_bytes: u64) -> io::Result<(Self, End)> {
+        const MAX_HEAD_BYTES: u64 = 64 * 1024;
+        let mut head = reader.take(MAX_HEAD_BYTES);
+        let first = read_line(&mut head)?;
+        let status = Some(&first)
             .filter(|l| l.starts_with("HTTP/1."))
             .and_then(|l| l.split_whitespace().nth(1)?.parse().ok())
-            .ok_or_else(|| bad("malformed HTTP response"))?;
+            .ok_or_else(|| invalid("malformed HTTP response"))?;
+        let mut end = match first.starts_with("HTTP/1.0") {
+            true => End::Closes,
+            false => End::KeepsOpen,
+        };
         let mut chunked = false;
         let mut length = None;
-        for (name, value) in lines.filter_map(|l| l.split_once(':')) {
-            let value = value.trim();
+        loop {
+            let line = read_line(&mut head)?;
+            if line.is_empty() {
+                break;
+            }
+            let Some((name, value)) = line.split_once(':') else {
+                continue;
+            };
+            let value = value.trim().to_ascii_lowercase();
             if name.eq_ignore_ascii_case("transfer-encoding") {
-                chunked = value.to_ascii_lowercase().contains("chunked");
+                chunked = value.contains("chunked");
             } else if name.eq_ignore_ascii_case("content-length") {
-                length = Some(value.parse().map_err(|_| bad("invalid Content-Length"))?);
+                length = Some(
+                    value
+                        .parse()
+                        .map_err(|_| invalid("invalid Content-Length"))?,
+                );
+            } else if name.eq_ignore_ascii_case("connection") && value.contains("close") {
+                end = End::Closes;
             }
         }
-        let rest = &raw[header_end + 4..];
-        let body = if chunked {
-            decode_chunks(rest).ok_or_else(|| bad("incomplete or malformed chunked response"))?
-        } else if let Some(length) = length {
-            let body: Option<&[u8]> = rest.get(..length);
-            body.ok_or_else(|| bad("incomplete HTTP response"))?
-                .to_vec()
-        } else if closed_cleanly || status == 204 {
-            rest.to_vec()
-        } else {
-            return Err(bad("the connection was lost during the response"));
+        if status == 204 {
+            (chunked, length) = (false, Some(0));
+        }
+
+        let mut body = Vec::new();
+        let mut read_exactly = |reader: &mut dyn BufRead, len: u64| {
+            if len > max_body_bytes - body.len() as u64 {
+                return Err(invalid("the response is too large"));
+            }
+            match reader.take(len).read_to_end(&mut body)? as u64 == len {
+                true => Ok(()),
+                false => Err(ErrorKind::UnexpectedEof.into()),
+            }
         };
-        Ok(Self { status, body })
+        if chunked {
+            loop {
+                let line = read_line(&mut reader.take(MAX_HEAD_BYTES))?;
+                let size = line.split(';').next().unwrap_or("").trim();
+                let size = u64::from_str_radix(size, 16)
+                    .map_err(|_| invalid("malformed chunked response"))?;
+                if size == 0 {
+                    break;
+                }
+                read_exactly(reader, size)?;
+                if !read_line(&mut reader.take(2))?.is_empty() {
+                    return Err(invalid("malformed chunked response"));
+                }
+            }
+            let mut trailers = reader.take(MAX_HEAD_BYTES);
+            while !read_line(&mut trailers)?.is_empty() {}
+        } else if let Some(length) = length {
+            read_exactly(reader, length)?;
+        } else {
+            end = End::IsClose;
+            reader.take(max_body_bytes + 1).read_to_end(&mut body)?;
+            if body.len() as u64 > max_body_bytes {
+                return Err(invalid("the response is too large"));
+            }
+        }
+        Ok((Self { status, body }, end))
     }
 }
 
-/// `None` if the last chunk is missing, or any is malformed.
-fn decode_chunks(mut raw: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(raw.len());
-    loop {
-        let line_end = raw.windows(2).position(|w| w == b"\r\n")?;
-        let line = std::str::from_utf8(&raw[..line_end]).ok()?;
-        let len = usize::from_str_radix(line.split(';').next()?.trim(), 16).ok()?;
-        raw = &raw[line_end + 2..];
-        if len == 0 {
-            return Some(out);
-        }
-        out.extend_from_slice(raw.get(..len)?);
-        raw = raw[len..].strip_prefix(b"\r\n")?;
+/// Without the line break, which must be there.
+fn read_line(reader: &mut impl BufRead) -> io::Result<String> {
+    let mut line = Vec::new();
+    reader.read_until(b'\n', &mut line)?;
+    if line.pop() != Some(b'\n') {
+        return Err(ErrorKind::UnexpectedEof.into());
     }
+    if line.last() == Some(&b'\r') {
+        line.pop();
+    }
+    Ok(String::from_utf8_lossy(&line).into_owned())
+}
+
+trait Stream: Read + Write + Send {}
+impl<T: Read + Write + Send> Stream for T {}
+
+type Connection = BufReader<Box<dyn Stream>>;
+
+struct Idle {
+    endpoint: Endpoint,
+    connection: Connection,
+    since: Instant,
+}
+
+/// Open connections without a request, the last used at the end.
+static IDLE: Mutex<Vec<Idle>> = Mutex::new(Vec::new());
+const MAX_IDLE: usize = 32;
+const MAX_IDLE_TIME: Duration = Duration::from_secs(60);
+
+fn idle() -> MutexGuard<'static, Vec<Idle>> {
+    IDLE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn take_idle(endpoint: &Endpoint) -> Option<Connection> {
+    let mut idle = idle();
+    idle.retain(|c| c.since.elapsed() < MAX_IDLE_TIME);
+    let found = idle.iter().rposition(|c| c.endpoint == *endpoint)?;
+    Some(idle.remove(found).connection)
+}
+
+fn put_idle(endpoint: &Endpoint, connection: Connection) {
+    let mut idle = idle();
+    if idle.len() == MAX_IDLE {
+        idle.remove(0);
+    }
+    idle.push(Idle {
+        endpoint: endpoint.clone(),
+        connection,
+        since: Instant::now(),
+    });
 }
 
 /// Sends `head`, which ends with an empty line and asks to close the connection, and `body`.
@@ -197,15 +305,61 @@ pub fn request(
     endpoint: &Endpoint,
     head: &str,
     body: &[u8],
-    max_response_bytes: u64,
+    max_body_bytes: u64,
 ) -> io::Result<Response> {
-    let context =
-        |what: &str, e: io::Error| io::Error::new(e.kind(), format!("{what} failed: {e}"));
-    let mut tcp = connect(endpoint).map_err(|e| context(&format!("connect {endpoint}"), e))?;
+    let mut connection = open(endpoint)?;
+    send(&mut connection, endpoint, head, body)?;
+    Ok(Response::read(&mut connection, max_body_bytes)?.0)
+}
+
+/// Like `request`, but `head` does not ask to close the connection: later requests use it again.
+///
+/// The server may receive the request twice, so this is only for those that can be repeated.
+pub fn repeatable_request(
+    endpoint: &Endpoint,
+    head: &str,
+    body: &[u8],
+    max_body_bytes: u64,
+) -> io::Result<Response> {
+    let reused = take_idle(endpoint).and_then(|mut connection| {
+        match send(&mut connection, endpoint, head, body) {
+            Ok(()) => Some(Ok(connection)),
+            // The server is there, but slow.
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                Some(Err(e))
+            }
+            // Servers close idle connections at any time. The others are probably closed too.
+            Err(_) => {
+                idle().retain(|c| c.endpoint != *endpoint);
+                None
+            }
+        }
+    });
+    let mut connection = match reused {
+        Some(connection) => connection?,
+        None => {
+            let mut connection = open(endpoint)?;
+            send(&mut connection, endpoint, head, body)?;
+            connection
+        }
+    };
+    let (response, end) = Response::read(&mut connection, max_body_bytes)?;
+    // Anything after the response would be taken for the next one.
+    if end == End::KeepsOpen && connection.buffer().is_empty() {
+        put_idle(endpoint, connection);
+    }
+    Ok(response)
+}
+
+fn open(endpoint: &Endpoint) -> io::Result<Connection> {
+    let mut tcp = connect(endpoint)
+        .map_err(|e| io::Error::new(e.kind(), format!("connect {endpoint} failed: {e}")))?;
     tcp.set_read_timeout(Some(Duration::from_secs(30)))?;
     tcp.set_write_timeout(Some(Duration::from_secs(60)))?;
+    // Otherwise the end of a request can wait for the server to acknowledge the start.
+    tcp.set_nodelay(true)?;
     if !endpoint.tls {
-        return exchange(tcp, endpoint, head, body, max_response_bytes);
+        return Ok(BufReader::new(Box::new(tcp)));
     }
     let mut tls =
         ClientConnection::new(tls_config()?, endpoint.server_name()?).map_err(io::Error::other)?;
@@ -214,13 +368,26 @@ pub fn request(
         tls.complete_io(&mut tcp)
             .map_err(|e| io::Error::other(format!("TLS with {endpoint} failed: {e}")))?;
     }
-    exchange(
-        StreamOwned::new(tls, tcp),
-        endpoint,
-        head,
-        body,
-        max_response_bytes,
-    )
+    Ok(BufReader::new(Box::new(StreamOwned::new(tls, tcp))))
+}
+
+/// Sends a request, and waits for the answer to begin.
+fn send(
+    connection: &mut Connection,
+    endpoint: &Endpoint,
+    head: &str,
+    body: &[u8],
+) -> io::Result<()> {
+    let stream = connection.get_mut();
+    stream.write_all(head.as_bytes())?;
+    stream.write_all(body)?;
+    stream.flush()?;
+    check_end(connection.fill_buf().map(|_| ()))?;
+    if !connection.buffer().is_empty() {
+        return Ok(());
+    }
+    let message = format!("{endpoint} closed the connection without an answer");
+    Err(io::Error::new(ErrorKind::UnexpectedEof, message))
 }
 
 fn connect(endpoint: &Endpoint) -> io::Result<TcpStream> {
@@ -232,30 +399,6 @@ fn connect(endpoint: &Endpoint) -> io::Result<TcpStream> {
         }
     }
     Err(last)
-}
-
-fn exchange(
-    mut stream: impl Read + Write,
-    endpoint: &Endpoint,
-    head: &str,
-    body: &[u8],
-    max_response_bytes: u64,
-) -> io::Result<Response> {
-    stream.write_all(head.as_bytes())?;
-    stream.write_all(body)?;
-    stream.flush()?;
-    let mut raw = Vec::with_capacity(4096);
-    let read = stream.take(max_response_bytes + 1).read_to_end(&mut raw);
-    let closed_cleanly = check_end(read.map(|_| ()))?;
-    if raw.len() as u64 > max_response_bytes {
-        let message = format!("the response of {endpoint} is over {max_response_bytes} bytes");
-        return Err(io::Error::new(ErrorKind::InvalidData, message));
-    }
-    if raw.is_empty() {
-        let message = format!("{endpoint} closed the connection without an answer");
-        return Err(io::Error::new(ErrorKind::UnexpectedEof, message));
-    }
-    Response::parse(&raw, closed_cleanly)
 }
 
 /// Whether reading until the end ended cleanly. Many servers close TLS connections without the
@@ -330,13 +473,32 @@ mod tests {
             let chunked =
                 format!("{OK}Transfer-Encoding: chunked\r\n\r\n2;x=y\r\nab\r\n1\r\nc\r\n0\r\n\r\n");
             assert_eq!(body(&chunked, clean), some("abc"));
-            for cut in [5, 6, 9] {
+            for cut in [1, 2, 5, 6, 9] {
                 assert_eq!(body(&chunked[..chunked.len() - cut], clean), None, "{cut}");
             }
             assert_eq!(body("HTTP/1.1 204 No Content\r\n\r\n", clean), some(""));
         }
         assert_eq!(body(&format!("{OK}\r\nabc"), true), some("abc"));
         assert_eq!(body(&format!("{OK}\r\nabc"), false), None);
+        // The next response is not part of this one.
+        for (raw, keeps_open, rest) in [
+            ("Content-Length: 1\r\n\r\nabc", true, "bc"),
+            (
+                "Transfer-Encoding: chunked\r\n\r\n1\r\na\r\n0\r\nX: y\r\n\r\nbc",
+                true,
+                "bc",
+            ),
+            ("Connection: Close\r\nContent-Length: 1\r\n\r\na", false, ""),
+            ("\r\na", false, ""),
+        ] {
+            let raw = format!("{OK}{raw}");
+            let mut reader = raw.as_bytes();
+            let (response, end) = Response::read(&mut reader, 1).unwrap();
+            assert_eq!((response.body, reader), (b"a".to_vec(), rest.as_bytes()));
+            assert_eq!(end == End::KeepsOpen, keeps_open, "{raw}");
+            let too_large = Response::read(&mut raw.as_bytes(), 0);
+            assert_eq!(too_large.err().unwrap().kind(), ErrorKind::InvalidData);
+        }
         assert_eq!(body("SSH-2.0-x\r\n\r\n", true), None);
         let huge = format!("{OK}Transfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\na");
         assert_eq!(body(&huge, true), None);

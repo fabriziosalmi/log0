@@ -389,13 +389,13 @@ fn s3_http_request(
         .map(|(k, v)| format!("{k}: {v}\r\n"))
         .collect();
     let req_head = format!(
-        "{method} {uri_path} HTTP/1.1\r\n{sent_headers}Authorization: {authorization}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "{method} {uri_path} HTTP/1.1\r\n{sent_headers}Authorization: {authorization}\r\nContent-Length: {}\r\n\r\n",
         body.len()
     );
 
     const MAX_S3_RESP_BYTES: u64 = 128 * 1024 * 1024 + 65_536;
-    let Response { status, body } = http::request(endpoint, &req_head, body, MAX_S3_RESP_BYTES)
-        .map_err(|e| {
+    let Response { status, body } =
+        http::repeatable_request(endpoint, &req_head, body, MAX_S3_RESP_BYTES).map_err(|e| {
             let message = format!("S3: {e}");
             match e.kind() {
                 ErrorKind::InvalidData => SegmentError::Invalid(message),
