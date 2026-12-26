@@ -6,7 +6,7 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
-use std::net::Ipv4Addr;
+use std::net::IpAddr;
 use std::path::Path;
 
 use log0_core::ql::CmpOp;
@@ -63,10 +63,17 @@ fn value(rng: &mut Rng, field: &str, drift: usize) -> Value {
         ("mixed", _) => rng.pick(&[json!(i64::MAX), json!("7"), json!(7), json!(u64::MAX)]),
         ("ok", _) => json!(rng.below(2) == 0),
         ("client_ip", 0) => json!(format!("10.{}.0.{}", rng.below(3), rng.below(40))),
-        ("client_ip", _) => rng.pick(&[json!("10.1.0.7"), json!("::1"), json!("-")]),
+        ("client_ip", _) => rng.pick(&[
+            json!("10.1.0.7"),
+            json!("::1"),
+            json!("2001:DB8::1"),
+            json!("-"),
+        ]),
         ("addr", _) => rng.pick(&[
             json!("192.168.1.1"),
             json!("2001:db8::1"),
+            json!("2001:db8:1::ff"),
+            json!("fe80::1"),
             json!("10.2.0.1"),
         ]),
         ("trace_id", 0) => json!(format!(
@@ -126,7 +133,18 @@ fn leaf(rng: &mut Rng, rows: &[Value]) -> Predicate {
         2 => Predicate::Cidr {
             field,
             cidr: rng
-                .pick(&["10.0.0.0/8", "10.1.0.0/16", "10.1.0.7/32", "0.0.0.0/0"])
+                .pick(&[
+                    "10.0.0.0/8",
+                    "10.1.0.0/16",
+                    "10.1.0.7/32",
+                    "10.1.0.7",
+                    "0.0.0.0/0",
+                    "2001:db8::/32",
+                    "2001:db8::/47",
+                    "2001:db8::1",
+                    "fe80::/10",
+                    "::/0",
+                ])
                 .into(),
         },
         3 => {
@@ -258,12 +276,20 @@ fn naive(p: &Predicate, row: &Value) -> bool {
             cmp(op, Some(ts.cmp(ts_ns)))
         }
         Predicate::Cidr { field: f, cidr } => {
-            let (net, len) = cidr.split_once('/').unwrap();
-            let net = u32::from(net.parse::<Ipv4Addr>().unwrap());
-            let host_bits = 32 - len.parse::<u32>().unwrap();
+            let bits = |ip: IpAddr| -> String {
+                let octets = match ip {
+                    IpAddr::V4(ip) => ip.octets().to_vec(),
+                    IpAddr::V6(ip) => ip.octets().to_vec(),
+                };
+                octets.iter().map(|o| format!("{o:08b}")).collect()
+            };
+            let (net, len) = cidr.split_once('/').unwrap_or((cidr, "128"));
+            let net = bits(net.parse().unwrap());
+            let prefix = &net[..net.len().min(len.parse().unwrap())];
             field(f)
-                .and_then(|v| text(v).parse::<Ipv4Addr>().ok())
-                .is_some_and(|ip| (u64::from(u32::from(ip) ^ net) >> host_bits) == 0)
+                .and_then(|v| text(v).parse().ok())
+                .map(bits)
+                .is_some_and(|ip| ip.len() == net.len() && ip.starts_with(prefix))
         }
         Predicate::Contains {
             field: f,

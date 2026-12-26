@@ -28,7 +28,21 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Run Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Run release test suite
-        run: cargo test --release --workspace
+        run: cargo test --locked --release --workspace
+
+  msrv:
+    name: Minimum Rust version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          # The rust-version of Cargo.toml.
+          toolchain: "1.89"
+
+      - name: Check that it builds
+        run: cargo check --locked --workspace --all-targets

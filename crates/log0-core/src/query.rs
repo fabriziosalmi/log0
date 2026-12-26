@@ -358,7 +358,7 @@ impl Database {
         Ok((total, stats.snapshot()))
     }
 
-    /// Q3: IPv4 CIDR match within a timestamp window `[start_ns, end_ns)`.
+    /// Q3: CIDR match within a timestamp window `[start_ns, end_ns)`.
     pub fn query_q3_cidr_window(
         &self,
         cidr: &str,
@@ -366,8 +366,7 @@ impl Database {
         end_ns: i64,
         opts: QueryOptions,
     ) -> Result<(u64, QueryStats), SegmentError> {
-        let (net, mask) = crate::ql::parse_ipv4_cidr(cidr)?;
-        let net_end = net | !mask;
+        let range = crate::ql::parse_ip_range(cidr)?;
         let stats = AtomicStats::default();
 
         let total: u64 = self
@@ -396,9 +395,8 @@ impl Database {
                             return Ok(0);
                         }
                         if opts.enable_zone_maps
-                            && let Some(ZoneMap::Ipv4 { min, max, .. }) =
-                                blk.col_zone_maps[c_idx].as_ref()
-                            && (*max < net || *min > net_end)
+                            && let Some(zone) = blk.col_zone_maps[c_idx].as_ref()
+                            && !range.may_match(zone)
                         {
                             return Ok(0);
                         }
@@ -415,8 +413,7 @@ impl Database {
                                 blk.row_count,
                                 start_ns,
                                 end_ns,
-                                net,
-                                mask,
+                                range,
                             )?)
                         } else {
                             Ok(count_ip_cidr_with_ts(
@@ -425,8 +422,7 @@ impl Database {
                                 blk.row_count,
                                 start_ns,
                                 end_ns,
-                                net,
-                                mask,
+                                range,
                             )?)
                         }
                     })

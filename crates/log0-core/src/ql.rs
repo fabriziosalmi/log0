@@ -1,14 +1,12 @@
 // SPDX-FileCopyrightText: 2026 Fabrizio Salmi <https://github.com/fabriziosalmi>
 // SPDX-License-Identifier: Apache-2.0
 
-use std::net::Ipv4Addr;
-
 use serde::{Deserialize, Serialize};
 
 use crate::query::{Database, QueryOptions, QueryStats};
 use crate::segment::SegmentError;
 use crate::time::{epoch_to_ns, format_rfc3339_ns, parse_rfc3339_ns};
-use crate::types::{ColumnType, parse_canonical_ip};
+use crate::types::{ColumnType, IpRange, parse_canonical_ip};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum CmpOp {
@@ -277,7 +275,7 @@ impl FilterParser<'_> {
         Ok(pred)
     }
 
-    /// `<field><op><value>`, `<field> [NOT] in <cidr>`, or `<field> [NOT] contains <text>`.
+    /// `<field><op><value>`, `<field> [NOT] in <range>`, or `<field> [NOT] contains <text>`.
     fn term(&mut self) -> Result<Predicate, SegmentError> {
         let Some(Token::Word(word)) = self.tokens.get(self.pos) else {
             return Err(SegmentError::Invalid("expected a filter term".into()));
@@ -419,14 +417,20 @@ pub fn parse_query(input: &str) -> Result<QueryPlan, SegmentError> {
     };
 
     let mut stage = OutputStage::Rows { limit: 20 };
-    for raw_stage in parts.iter().skip(1) {
-        let s = raw_stage.trim();
-        if s.is_empty() {
-            continue;
-        }
-        let stoks: Vec<&str> = s.split_whitespace().collect();
+    let mut stages = parts[1..]
+        .iter()
+        .map(|s| s.split_whitespace().collect::<Vec<_>>())
+        .filter(|stoks| !stoks.is_empty());
+    if let Some(stoks) = stages.next() {
         match stoks[0].to_ascii_lowercase().as_str() {
-            "count" => stage = OutputStage::Count,
+            "count" => {
+                if stoks.len() != 1 {
+                    return Err(SegmentError::Invalid(
+                        "usage: | count (to count per value, use topk)".into(),
+                    ));
+                }
+                stage = OutputStage::Count;
+            }
             "stats" => {
                 let what: String = stoks[1..].concat();
                 if !matches!(what.to_ascii_lowercase().as_str(), "count" | "count()") {
@@ -437,7 +441,7 @@ pub fn parse_query(input: &str) -> Result<QueryPlan, SegmentError> {
                 stage = OutputStage::Count;
             }
             "topk" => {
-                if stoks.len() < 3 {
+                if stoks.len() != 3 {
                     return Err(SegmentError::Invalid("usage: | topk <N> <field>".into()));
                 }
                 let k: usize = stoks[1]
@@ -454,7 +458,7 @@ pub fn parse_query(input: &str) -> Result<QueryPlan, SegmentError> {
                 };
             }
             "histogram" => {
-                if stoks.len() < 2 {
+                if stoks.len() != 2 {
                     return Err(SegmentError::Invalid(
                         "usage: | histogram <interval>".into(),
                     ));
@@ -463,7 +467,7 @@ pub fn parse_query(input: &str) -> Result<QueryPlan, SegmentError> {
                 stage = OutputStage::Histogram { bucket_secs };
             }
             "limit" => {
-                if stoks.len() < 2 {
+                if stoks.len() != 2 {
                     return Err(SegmentError::Invalid("usage: | limit <N>".into()));
                 }
                 let limit: usize = stoks[1]
@@ -477,6 +481,13 @@ pub fn parse_query(input: &str) -> Result<QueryPlan, SegmentError> {
                 )));
             }
         }
+    }
+    // Ignoring one of them would give the answer to another question.
+    if let Some(stoks) = stages.next() {
+        return Err(SegmentError::Invalid(format!(
+            "only one pipe stage is supported: unexpected `| {}`",
+            stoks.join(" ")
+        )));
     }
 
     Ok(QueryPlan { filters, stage })
@@ -540,28 +551,12 @@ fn cmp_pred(field: String, op: CmpOp, val: &str) -> Result<Predicate, SegmentErr
     }
 }
 
-/// Parses `a.b.c.d/len` into `(network, mask)`.
-pub(crate) fn parse_ipv4_cidr(cidr: &str) -> Result<(u32, u32), SegmentError> {
-    let (ip_s, pref_s) = cidr
-        .split_once('/')
-        .ok_or_else(|| SegmentError::Invalid("invalid CIDR".into()))?;
-    let ip: Ipv4Addr = ip_s
-        .parse()
-        .map_err(|_| SegmentError::Invalid("invalid CIDR IP".into()))?;
-    let prefix: u32 = pref_s
-        .parse()
-        .map_err(|_| SegmentError::Invalid("invalid CIDR prefix".into()))?;
-    if prefix > 32 {
-        return Err(SegmentError::Invalid(format!(
-            "invalid IPv4 CIDR prefix /{prefix} (must be 0..=32)"
-        )));
-    }
-    let mask = if prefix == 0 {
-        0
-    } else {
-        !0u32 << (32 - prefix)
-    };
-    Ok((u32::from(ip) & mask, mask))
+pub(crate) fn parse_ip_range(s: &str) -> Result<IpRange, SegmentError> {
+    IpRange::parse(s).ok_or_else(|| {
+        SegmentError::Invalid(format!(
+            "invalid IP range {s}: expected for example 10.0.0.0/8 or 2001:db8::/32"
+        ))
+    })
 }
 
 /// Physical layouts understood by the typed fast-path kernels.
@@ -796,6 +791,30 @@ mod tests {
         let parts = split_pipeline(r#"msg~"a \"| b" | count"#).unwrap();
         assert_eq!(parts, [r#"msg~"a \"| b" "#, " count"]);
         assert!(split_pipeline(r#"msg~"a"#).is_err());
+    }
+
+    #[test]
+    fn stages_are_never_ignored() {
+        for query in [
+            "* | topk 5 uri | limit 2",
+            "* | limit 5 | count",
+            "* | count | | count",
+            "* | count by uri",
+            "* | topk 5 uri by stream",
+            "* | histogram 5m stream",
+            "* | limit 5 offset 5",
+        ] {
+            assert!(parse_query(query).is_err(), "{query}");
+        }
+        for query in [
+            "*",
+            "* |",
+            "* | count |",
+            "* | | limit 5",
+            "* | stats count()",
+        ] {
+            assert!(parse_query(query).is_ok(), "{query}");
+        }
     }
 
     #[test]

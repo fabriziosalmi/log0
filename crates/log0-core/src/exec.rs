@@ -7,7 +7,7 @@
 use std::cell::{OnceCell, RefCell};
 use std::collections::BTreeMap;
 use std::collections::hash_map::Entry;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
 use std::rc::Rc;
 use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
@@ -22,7 +22,7 @@ use crate::column::{ChunkReader, Column, unpack_overflow};
 use crate::encoding::{NULL_CODE, decode_rle_u8, decode_rle_u32, decode_ts_dod};
 use crate::ql::{
     CmpOp, GroupLabel, OutputStage, Predicate, QueryOutput, QueryPlan, Series, SeriesSpec,
-    parse_ipv4_cidr,
+    parse_ip_range,
 };
 use crate::query::{
     AtomicStats, COUNT_PARTS, Database, QueryOptions, QueryStats, RowOrder, count_batch,
@@ -35,7 +35,7 @@ use crate::template::{
 };
 use crate::time::format_rfc3339_ns;
 use crate::types::{
-    CellValue, ColumnType, parse_canonical_ip, severity_query_code, u8_to_severity,
+    CellValue, ColumnType, IpRange, parse_canonical_ip, severity_query_code, u8_to_severity,
 };
 
 /// Row indices within a block, in ascending order.
@@ -77,7 +77,7 @@ enum Test<'p> {
     Eq(&'p str),
     Contains(&'p str, Box<memmem::Finder<'p>>),
     Regex(Regex, RegexShape),
-    Cidr(u32, u32),
+    Cidr(IpRange),
     /// Compares as integers when both sides are, else as floats.
     Num(&'p CmpOp, Option<i64>, f64),
 }
@@ -99,8 +99,8 @@ impl Test<'_> {
             Test::Contains(_, finder) => finder.find(s).is_some(),
             Test::Regex(re, _) => re.is_match(s),
             Test::Cidr(..) => utf8()
-                .and_then(|s| s.parse::<Ipv4Addr>().ok())
-                .is_some_and(|ip| self.ip(ip.into())),
+                .and_then(|s| s.parse().ok())
+                .is_some_and(|ip| self.ip(ip)),
             // Columns whose type drifted within a segment are stored as text, so numeric
             // strings compare as numbers.
             Test::Num(op, int, float) => utf8()
@@ -114,9 +114,8 @@ impl Test<'_> {
 
     fn ip(&self, ip: IpAddr) -> bool {
         match (self, ip) {
-            (Test::Cidr(net, mask), IpAddr::V4(ip)) => u32::from(ip) & mask == *net,
-            (Test::Cidr(..), IpAddr::V6(_)) => false,
-            _ => self.text(ip.to_string().as_bytes()),
+            (Test::Cidr(range), ip) => range.contains(ip),
+            (_, ip) => self.text(ip.to_string().as_bytes()),
         }
     }
 
@@ -209,10 +208,7 @@ impl<'p> Node<'p> {
                     .map_err(|e| SegmentError::Invalid(format!("regex: {e}")))?;
                 (field, Test::Regex(re, RegexShape::analyze(pattern)))
             }
-            Predicate::Cidr { field, cidr } => {
-                let (net, mask) = parse_ipv4_cidr(cidr)?;
-                (field, Test::Cidr(net, mask))
-            }
+            Predicate::Cidr { field, cidr } => (field, Test::Cidr(parse_ip_range(cidr)?)),
             Predicate::NumCmp { field, op, value } => {
                 (field, Test::Num(op, Some(*value), *value as f64))
             }
@@ -307,9 +303,7 @@ fn field_may_match(
             (Some(ZoneMap::Float64 { min, max }), Test::Eq(v)) => {
                 v.parse::<f64>().is_ok_and(|v| *min <= v && v <= *max)
             }
-            (Some(ZoneMap::Ipv4 { min, max, .. }), Test::Cidr(net, mask)) => {
-                *min <= (net | !mask) && *max >= *net
-            }
+            (Some(zone), Test::Cidr(range)) => range.may_match(zone),
             _ => true,
         };
         if !possible {

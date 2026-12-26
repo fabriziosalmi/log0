@@ -249,7 +249,7 @@ root_domain = ".s3.garage.localhost"
         serve_proc = start_server()
         subprocess.run(["docker", "rm", "-f", cname], check=True, stdout=subprocess.DEVNULL)
         st, raw = http_req("http://127.0.0.1:19530/query", "POST", queries[0][1].encode())
-        assert st >= 400 and b"S3 connect" in raw, f"expected S3 connect failure after stopping Garage, got HTTP {st}: {raw}"
+        assert st >= 400 and b"S3: connect" in raw, f"expected S3 connect failure after stopping Garage, got HTTP {st}: {raw}"
         print("  BREAK-TEST (Garage S3 stopped): PASS (explicit S3 connect error, zero local data.l0b cheat)")
         serve_proc.terminate()
         serve_proc.wait(timeout=10)

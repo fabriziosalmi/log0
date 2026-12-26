@@ -4,6 +4,40 @@ All notable changes to `log0` are documented in this file.
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-26
+
+Databases of versions 1.0.0 to 1.2.0 work as they are. Logs that are already stored do not get the new fields.
+
+Queries with pipe stages that were ignored now fail: see "Fixed" before you upgrade dashboards and scripts.
+
+### Added
+- HTTPS to S3, OpenObserve, and `--peers`, for example `--s3-endpoint https://s3.eu-west-1.amazonaws.com`. `log0` trusts the certificate authorities of the system, or those in `SSL_CERT_FILE`. The download grows from about 3 to 5 MB. `log0 serve` itself still needs a reverse proxy for HTTPS.
+- Temporary S3 credentials, with `AWS_SESSION_TOKEN` or `LOG0_S3_SESSION_TOKEN`.
+- IPv6 ranges, in the query language (`client_ip in 2001:db8::/32`) and in LogQL (`ip("2001:db8::/32")`). A single address works too, with or without a prefix length. IPv4 ranges do not match IPv6 addresses such as `::ffff:10.0.0.1`.
+- Syslog messages have the fields `host`, `app`, and `pid`, in both common formats (RFC 5424 and RFC 3164), and the time that the sender states if it is complete. `msg` is still the whole message.
+- Access logs have the fields `user`, `referer`, and `user_agent`.
+
+### Fixed
+- Access log lines of requests that are not HTTP, empty, or with a quote in the URI were stored as plain text, without a status and with the time of ingestion. Those are often the requests of scanners.
+- Responses of S3 and peers that end early are an error, also if they are chunked.
+- S3 endpoints and peers can be IPv6 addresses, as in `http://[::1]:3900`.
+- `log0 query` printed only the first 20 buckets of a histogram.
+- Pipe stages and arguments that a query cannot use are an error. They were ignored, which gave the answer to another question: `* | topk 5 uri | limit 2` returned rows, and `* | count by uri` the total. `log0 export --query` ignored every stage, and exported all matching rows.
+- `log0 serve --help` printed the value of `LOG0_AUTH_TOKEN`.
+- `log0 query --format csv` printed rows as JSON. They are now CSV, with a column for each field.
+- `log0 query ... | head` ended with a panic.
+- `--max-segment-rows 0` and similar options wrote a segment for each row. They are now rejected, like levels of zstd outside 1-22.
+- Error messages are plain text instead of Rust structures, and name the file, database, or address that they are about.
+- `LICENSE` is the official text of Apache-2.0, which GitHub and license scanners recognize. It was abridged in places. `NOTICE` is now in the release archives, and both files are in the images.
+
+### Changed
+- Requests to S3 use open connections again. Each used to open its own. With a simulated round trip of 20 ms, a query with 18 requests takes 134 ms instead of 389 over HTTPS, and 133 instead of 257 over HTTP.
+- `/insert/ndjson` and `/internal/flush` send their JSON as `application/json`, and a 401 has a `WWW-Authenticate` header.
+- `/metrics` has a description of each metric.
+- The example Compose stacks are reachable from the same machine only.
+- The Helm chart meets the "restricted" Pod Security Standard, and does not mount a service account token.
+- Every option has a description in `--help`.
+
 ## [1.2.0] - 2026-12-25
 
 Databases of versions 1.0.0 and 1.1.0 work as they are, and so does the write-ahead log that a crash of 1.1.0 leaves behind. The opposite does not hold: if you go back to 1.1.0, stop the server cleanly first. Otherwise 1.1.0 sets the new log aside as damaged, without deleting it.
@@ -122,3 +156,9 @@ Initial public release of `log0`: a single-node, NVMe-first, log-shaped data sea
 - Edge-to-central OpenObserve export (`log0 export`): streams full or filtered local DBs to OpenObserve `POST /api/{org}/{stream}/_multi` with `zstd` compression and Basic Auth from environment variables (verified live against `public.ecr.aws/zinclabs/openobserve:latest`).
 - Native stdio MCP server (`log0 mcp`) exposing `log0_inspect`, `log0_templates`, and `log0_query` over JSON-RPC 2.0.
 - Drop-in adoption assets: one-command Grafana + `log0` Docker Compose stack (`examples/grafana-stack/`), shipper recipes (`examples/shippers/` for Vector, Fluent Bit, OTel Collector, Caddy, rsyslog), distroless non-root `Dockerfile`, hardened `systemd` unit, minimal Helm chart, Homebrew formula, and multi-platform release workflow.
+
+[Unreleased]: https://github.com/fabriziosalmi/log0/compare/v1.3.0...HEAD
+[1.3.0]: https://github.com/fabriziosalmi/log0/compare/v1.2.0...v1.3.0
+[1.2.0]: https://github.com/fabriziosalmi/log0/compare/v1.1.0...v1.2.0
+[1.1.0]: https://github.com/fabriziosalmi/log0/compare/v1.0.0...v1.1.0
+[1.0.0]: https://github.com/fabriziosalmi/log0/releases/tag/v1.0.0

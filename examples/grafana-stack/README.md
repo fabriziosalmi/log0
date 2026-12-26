@@ -9,7 +9,7 @@ cd examples/grafana-stack
 docker compose up -d --build
 ```
 
-Open `http://127.0.0.1:3000` (anonymous admin enabled for local exploration).
+Open `http://127.0.0.1:3000` (anonymous admin enabled for local exploration). The ports are open on this machine only: before you expose them, set `--auth-token` and turn off anonymous access.
 
 ## Send Sample Logs
 
