@@ -120,7 +120,7 @@ Download the latest release tarball and `SHA256SUMS.txt` from [GitHub Releases](
 
 ```bash
 docker run --rm -p 127.0.0.1:9420:9420 -p 127.0.0.1:5514:5514/udp \
-  -v log0-data:/data ghcr.io/fabriziosalmi/log0:1.2.0
+  -v log0-data:/data ghcr.io/fabriziosalmi/log0:1.3.0
 ```
 
 This is reachable from the same machine only. To open it to the network, remove `127.0.0.1:` and set a token with `-e LOG0_AUTH_TOKEN=...`.

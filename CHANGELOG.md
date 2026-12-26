@@ -4,6 +4,12 @@ All notable changes to `log0` are documented in this file.
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-26
+
+Databases of versions 1.0.0 to 1.2.0 work as they are. Logs that are already stored do not get the new fields.
+
+Queries with pipe stages that were ignored now fail: see "Fixed" before you upgrade dashboards and scripts.
+
 ### Added
 - HTTPS to S3, OpenObserve, and `--peers`, for example `--s3-endpoint https://s3.eu-west-1.amazonaws.com`. `log0` trusts the certificate authorities of the system, or those in `SSL_CERT_FILE`. The download grows from about 3 to 5 MB. `log0 serve` itself still needs a reverse proxy for HTTPS.
 - Temporary S3 credentials, with `AWS_SESSION_TOKEN` or `LOG0_S3_SESSION_TOKEN`.
@@ -151,7 +157,8 @@ Initial public release of `log0`: a single-node, NVMe-first, log-shaped data sea
 - Native stdio MCP server (`log0 mcp`) exposing `log0_inspect`, `log0_templates`, and `log0_query` over JSON-RPC 2.0.
 - Drop-in adoption assets: one-command Grafana + `log0` Docker Compose stack (`examples/grafana-stack/`), shipper recipes (`examples/shippers/` for Vector, Fluent Bit, OTel Collector, Caddy, rsyslog), distroless non-root `Dockerfile`, hardened `systemd` unit, minimal Helm chart, Homebrew formula, and multi-platform release workflow.
 
-[Unreleased]: https://github.com/fabriziosalmi/log0/compare/v1.2.0...HEAD
+[Unreleased]: https://github.com/fabriziosalmi/log0/compare/v1.3.0...HEAD
+[1.3.0]: https://github.com/fabriziosalmi/log0/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/fabriziosalmi/log0/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/fabriziosalmi/log0/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/fabriziosalmi/log0/releases/tag/v1.0.0
