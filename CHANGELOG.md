@@ -5,12 +5,16 @@ All notable changes to `log0` are documented in this file.
 ## [Unreleased]
 
 ### Added
+- HTTPS to S3, OpenObserve, and `--peers`, for example `--s3-endpoint https://s3.eu-west-1.amazonaws.com`. `log0` trusts the certificate authorities of the system, or those in `SSL_CERT_FILE`. The download grows from about 3 to 5 MB. `log0 serve` itself still needs a reverse proxy for HTTPS.
+- Temporary S3 credentials, with `AWS_SESSION_TOKEN` or `LOG0_S3_SESSION_TOKEN`.
 - IPv6 ranges, in the query language (`client_ip in 2001:db8::/32`) and in LogQL (`ip("2001:db8::/32")`). A single address works too, with or without a prefix length. IPv4 ranges do not match IPv6 addresses such as `::ffff:10.0.0.1`.
 - Syslog messages have the fields `host`, `app`, and `pid`, in both common formats (RFC 5424 and RFC 3164), and the time that the sender states if it is complete. `msg` is still the whole message.
 - Access logs have the fields `user`, `referer`, and `user_agent`.
 
 ### Fixed
 - Access log lines of requests that are not HTTP, empty, or with a quote in the URI were stored as plain text, without a status and with the time of ingestion. Those are often the requests of scanners.
+- Responses of S3 and peers that end early are an error, also if they are chunked.
+- S3 endpoints and peers can be IPv6 addresses, as in `http://[::1]:3900`.
 - `log0 query` printed only the first 20 buckets of a histogram.
 - Pipe stages and arguments that a query cannot use are an error. They were ignored, which gave the answer to another question: `* | topk 5 uri | limit 2` returned rows, and `* | count by uri` the total. `log0 export --query` ignored every stage, and exported all matching rows.
 - `log0 serve --help` printed the value of `LOG0_AUTH_TOKEN`.

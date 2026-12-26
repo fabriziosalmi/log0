@@ -16,11 +16,12 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::prelude::{BASE64_STANDARD, Engine as _};
+use log0_core::http::tls_config;
 use log0_core::wal::{self, Recovery};
 use log0_core::{
-    CompactReport, CompressionCodec, DEFAULT_MAX_SPAN_NS, Database, IngestConfig, MaintenanceLock,
-    OutputStage, QueryOptions, QueryOutput, QueryStats, SegmentError, WalSync, lock_for_serving,
-    parse_query,
+    CompactReport, CompressionCodec, DEFAULT_MAX_SPAN_NS, Database, Endpoint, IngestConfig,
+    MaintenanceLock, OutputStage, QueryOptions, QueryOutput, QueryStats, SegmentError, WalSync,
+    lock_for_serving, parse_query,
 };
 use serde::{Deserialize, Serialize};
 use tokio::net::{TcpListener, UdpSocket};
@@ -30,9 +31,7 @@ use crate::engine::{
     run_retention,
 };
 pub use crate::peers::PeerCall;
-use crate::peers::{
-    PeerFailure, merge_query_outputs, normalize_peer_addr, prepare_fanout_query, query_peer_http,
-};
+use crate::peers::{PeerFailure, merge_query_outputs, prepare_fanout_query, query_peer};
 use crate::{ingest, loki_api, syslog};
 use ingest::{Admission, MAX_BODY_BYTES};
 
@@ -47,7 +46,7 @@ pub struct ServeConfig {
     pub compact_interval_secs: u64,
     pub compact_min_segments: usize,
     pub compact_target_rows: usize,
-    pub peers: Vec<String>,
+    pub peers: Vec<Endpoint>,
     pub peer_timeout_ms: u64,
     pub peer_strict: bool,
     pub auth_token: Option<String>,
@@ -61,7 +60,7 @@ pub struct AppState {
     pub ingest: IngestQueue,
     pub admission: Arc<Admission>,
     pub metrics: Arc<Metrics>,
-    peers: Vec<String>,
+    peers: Vec<Endpoint>,
     peer_timeout: Duration,
     peer_strict: bool,
     auth_token: Option<String>,
@@ -374,9 +373,9 @@ pub async fn run_federated(
                 (call.clone(), state.peer_timeout, state.auth_token.clone());
             let task = {
                 let peer = peer.clone();
-                tokio::spawn(async move {
-                    query_peer_http(&peer, &call, timeout, auth.as_deref()).await
-                })
+                tokio::spawn(
+                    async move { query_peer(&peer, &call, timeout, auth.as_deref()).await },
+                )
             };
             peer_tasks.push((peer, task));
         }
@@ -426,6 +425,7 @@ pub async fn run_federated(
                 }
                 Err(error) => {
                     metrics.peer_errors.fetch_add(1, Ordering::Relaxed);
+                    let peer = peer.to_string();
                     res.failed_peers.push(PeerFailure { peer, error });
                 }
             }
@@ -555,16 +555,14 @@ pub fn run_serve(cfg: ServeConfig) -> Result<(), Box<dyn std::error::Error>> {
             )));
         }
 
-        let mut peers = Vec::new();
-        for p in cfg.peers {
-            let norm = normalize_peer_addr(&p).map_err(std::io::Error::other)?;
-            if !norm.is_empty() {
-                peers.push(norm);
-            }
+        if cfg.peers.iter().any(|p| p.tls) {
+            // Better to know now than from failing queries.
+            tls_config()?;
         }
-        let peers_display = if peers.is_empty() {
+        let peers_display = if cfg.peers.is_empty() {
             "none".to_string()
         } else {
+            let peers: Vec<String> = cfg.peers.iter().map(Endpoint::to_string).collect();
             peers.join(",")
         };
         let auth_enabled = cfg.auth_token.as_deref().is_some_and(|t| !t.is_empty());
@@ -581,7 +579,7 @@ pub fn run_serve(cfg: ServeConfig) -> Result<(), Box<dyn std::error::Error>> {
             ingest: ingest.clone(),
             admission,
             metrics,
-            peers,
+            peers: cfg.peers,
             peer_timeout: Duration::from_millis(cfg.peer_timeout_ms),
             peer_strict: cfg.peer_strict,
             auth_token: cfg.auth_token,

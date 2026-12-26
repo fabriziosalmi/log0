@@ -1,6 +1,6 @@
 # log0
 
-**Fast, tiny, zero-config log search in a single small binary (~3 MB download).**
+**Fast, tiny, zero-config log search in a single small binary (~5 MB download).**
 
 `log0` stores and searches hundreds of millions of log lines on one machine without a cluster, without schemas, and without gigabytes of RAM. It compresses 42 GB of raw JSON logs down to **3.5 GB on disk**, indexes files at over **600,000 lines per second** on an Apple M4, and answers searches in **milliseconds** while staying under **500 MB of memory**.
 
@@ -59,7 +59,7 @@ log0 serve --db ./my-logs --listen 127.0.0.1:9420 --syslog-udp 127.0.0.1:5514
 LOG0_AUTH_TOKEN="your-secret-token" log0 serve --db ./my-logs --listen 0.0.0.0:9420
 ```
 
-> Security note: for internet-facing or untrusted networks, always enable `--auth-token` (`LOG0_AUTH_TOKEN`) and terminate TLS via a reverse proxy (Caddy/Nginx) or private mesh (Tailscale/WireGuard). The minimal built-in S3 and OpenObserve HTTP clients use `http://` (intended for private networks, localhost, or a local TLS tunnel).
+> Security note: for internet-facing or untrusted networks, always enable `--auth-token` (`LOG0_AUTH_TOKEN`) and terminate TLS via a reverse proxy (Caddy/Nginx) or private mesh (Tailscale/WireGuard). As a client, `log0` speaks HTTPS to S3, OpenObserve, and `--peers`, and trusts the certificate authorities of the system. For a private one, set `SSL_CERT_FILE`. With `http://`, tokens and logs travel in the clear: use it only on networks you trust.
 
 Send logs via any standard protocol (compressed with `gzip`, `zstd`, `deflate`, or `snappy` if you like):
 
@@ -116,7 +116,7 @@ Download the latest release tarball and `SHA256SUMS.txt` from [GitHub Releases](
 - Linux `arm64` (`aarch64-unknown-linux-gnu`)
 - macOS Apple Silicon (`aarch64-apple-darwin`)
 
-### Docker (Distroless, Non-Root, ~55 MB)
+### Docker (Distroless, Non-Root, ~60 MB)
 
 ```bash
 docker run --rm -p 127.0.0.1:9420:9420 -p 127.0.0.1:5514:5514/udp \
@@ -165,6 +165,8 @@ Offload immutable segment payloads to any S3-compatible store (verified against 
 LOG0_S3_ACCESS_KEY_ID=... LOG0_S3_SECRET_ACCESS_KEY=... \
   log0 archive --db ./my-logs --s3-endpoint http://127.0.0.1:3900 --s3-bucket log0-cold --s3-region garage
 ```
+
+For AWS, use `--s3-endpoint https://s3.eu-west-1.amazonaws.com --s3-region eu-west-1`. The usual `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and `AWS_SESSION_TOKEN` work too.
 
 Copies of an archived database share its S3 objects: pruning or compacting one copy deletes objects that the others still need.
 

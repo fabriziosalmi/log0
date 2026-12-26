@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand, ValueEnum};
 use log0_core::{
-    CompressionCodec, DEFAULT_MAX_SPAN_NS, Database, IngestConfig, IngestStats, Ingestor,
+    CompressionCodec, DEFAULT_MAX_SPAN_NS, Database, Endpoint, IngestConfig, IngestStats, Ingestor,
     QueryOptions, WalSync, archive_segments_to_s3, compact_segments, ingest_ndjson,
     inspect_database, prune_before, ql::parse_duration_secs, time::parse_rfc3339_ns,
 };
@@ -163,9 +163,10 @@ enum Commands {
         /// Target rows per compacted segment
         #[arg(long, default_value_t = 1_048_576, value_parser = parse_rows)]
         compact_target_rows: usize,
-        /// Optional comma-separated list of peer log0 serve endpoints for stateless fan-out queries
-        #[arg(long, value_delimiter = ',')]
-        peers: Vec<String>,
+        /// Optional comma-separated list of peer log0 serve endpoints for stateless fan-out queries,
+        /// e.g. node2:9420,https://node3.example.com
+        #[arg(long, value_delimiter = ',', value_parser = parse_peer)]
+        peers: Vec<Endpoint>,
         /// Per-peer HTTP query timeout in milliseconds
         #[arg(long, default_value_t = 5000)]
         peer_timeout_ms: u64,
@@ -188,8 +189,8 @@ enum Commands {
         /// Database directory
         #[arg(long)]
         db: PathBuf,
-        /// S3 endpoint, e.g. http://127.0.0.1:3900. The credentials are read from
-        /// LOG0_S3_ACCESS_KEY_ID and LOG0_S3_SECRET_ACCESS_KEY
+        /// S3 endpoint, e.g. http://127.0.0.1:3900 or https://s3.eu-west-1.amazonaws.com. The credentials are read from
+        /// LOG0_S3_ACCESS_KEY_ID and LOG0_S3_SECRET_ACCESS_KEY, or those with AWS_ in place of LOG0_S3_
         #[arg(long)]
         s3_endpoint: String,
         /// Bucket, which must exist
@@ -210,7 +211,7 @@ enum Commands {
         /// Database directory
         #[arg(long)]
         db: PathBuf,
-        /// OpenObserve address, e.g. http://127.0.0.1:5080. The credentials are read from
+        /// OpenObserve address, e.g. http://127.0.0.1:5080 or https://o2.example.com. The credentials are read from
         /// OPENOBSERVE_USER and OPENOBSERVE_PASSWORD
         #[arg(long)]
         openobserve_url: String,
@@ -239,6 +240,10 @@ fn parse_duration(s: &str) -> Result<Duration, String> {
     parse_duration_secs(s)
         .map(|secs| Duration::from_secs(secs as u64))
         .map_err(|e| e.to_string())
+}
+
+fn parse_peer(s: &str) -> Result<Endpoint, String> {
+    Endpoint::parse(s, 9420)
 }
 
 /// A number of rows. With 0, every row would become a segment of its own.

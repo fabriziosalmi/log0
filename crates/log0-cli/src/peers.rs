@@ -3,11 +3,15 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap};
+use std::io;
 use std::time::Duration;
 
-use log0_core::{OutputStage, QueryOutput, parse_query, split_pipeline};
+use log0_core::http::{Response, check_end, tls_config};
+use log0_core::{Endpoint, OutputStage, QueryOutput, parse_query, split_pipeline};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PeerFailure {
@@ -22,19 +26,6 @@ pub struct PeerQueryResponse {
     pub blocks_scanned: u64,
     pub chunks_decompressed: u64,
     pub bytes_read: u64,
-}
-
-/// Normalizes `http://host:port/` or `host:port` to `host:port`, rejecting `https://`
-/// explicitly rather than silently downgrading to plaintext TCP.
-pub fn normalize_peer_addr(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
-    if trimmed.starts_with("https://") {
-        return Err(format!(
-            "HTTPS peer '{trimmed}' is not supported without TLS; use http:// over a private/mesh network or TLS proxy"
-        ));
-    }
-    let no_scheme = trimmed.strip_prefix("http://").unwrap_or(trimmed);
-    Ok(no_scheme.trim_end_matches('/').to_string())
 }
 
 /// Rewrites `| topk K field` with an oversampled `K` during multi-node fan-out
@@ -57,38 +48,6 @@ pub fn prepare_fanout_query(q: &str) -> (String, Option<usize>, Option<usize>) {
     }
 }
 
-fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity(raw.len());
-    let mut pos = 0usize;
-    while pos < raw.len() {
-        let rel_crlf = raw[pos..]
-            .windows(2)
-            .position(|w| w == b"\r\n")
-            .ok_or_else(|| "malformed chunked response (missing CRLF)".to_string())?;
-        let size_line = std::str::from_utf8(&raw[pos..pos + rel_crlf])
-            .map_err(|e| format!("invalid chunk size utf8: {e}"))?;
-        let size_hex = size_line.split(';').next().unwrap_or("").trim();
-        let chunk_len = usize::from_str_radix(size_hex, 16)
-            .map_err(|e| format!("invalid chunk hex '{size_hex}': {e}"))?;
-        pos += rel_crlf + 2;
-        if chunk_len == 0 {
-            break;
-        }
-        let end = pos
-            .checked_add(chunk_len)
-            .ok_or_else(|| "chunked response length overflow".to_string())?;
-        let slice = raw
-            .get(pos..end)
-            .ok_or_else(|| "truncated chunked response body".to_string())?;
-        out.extend_from_slice(slice);
-        pos = end;
-        if pos.checked_add(2).is_some_and(|e| e <= raw.len()) && &raw[pos..pos + 2] == b"\r\n" {
-            pos += 2;
-        }
-    }
-    Ok(out)
-}
-
 /// A request that a peer answers with a `PeerQueryResponse` about its own data only.
 #[derive(Clone, Debug)]
 pub struct PeerCall {
@@ -97,95 +56,72 @@ pub struct PeerCall {
     pub body: String,
 }
 
-/// Sends a `POST` over HTTP/1.1 to a single peer, with a timeout.
-pub async fn query_peer_http(
-    peer_addr: &str,
+/// Sends a `POST` to a single peer, with a timeout.
+pub async fn query_peer(
+    peer: &Endpoint,
     call: &PeerCall,
     timeout: Duration,
     auth_token: Option<&str>,
 ) -> Result<PeerQueryResponse, String> {
-    const MAX_PEER_RESP_BYTES: u64 = 64 * 1024 * 1024;
-    let addr = normalize_peer_addr(peer_addr)?;
-    let body_bytes = call.body.as_bytes();
     let auth_hdr = match auth_token {
         Some(tok) if !tok.is_empty() => format!("Authorization: Bearer {tok}\r\n"),
         _ => String::new(),
     };
     let req = format!(
-        "POST {} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: {}\r\n{auth_hdr}X-Log0-Local-Only: 1\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+        "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: {}\r\n{auth_hdr}X-Log0-Local-Only: 1\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
         call.path,
+        peer.host_header(),
         call.content_type,
-        body_bytes.len()
+        call.body.len(),
+        call.body,
     );
-
-    tokio::time::timeout(timeout, async move {
-        let mut stream = tokio::net::TcpStream::connect(&addr)
+    let answer = async {
+        let tcp = TcpStream::connect((peer.host.as_str(), peer.port))
             .await
-            .map_err(|e| format!("connect {addr} failed: {e}"))?;
-        stream
-            .write_all(req.as_bytes())
-            .await
-            .map_err(|e| format!("write headers to {addr} failed: {e}"))?;
-        stream
-            .write_all(body_bytes)
-            .await
-            .map_err(|e| format!("write body to {addr} failed: {e}"))?;
-        stream
-            .flush()
-            .await
-            .map_err(|e| format!("flush to {addr} failed: {e}"))?;
-
-        let mut resp = Vec::with_capacity(4096);
-        stream
-            .take(MAX_PEER_RESP_BYTES + 1)
-            .read_to_end(&mut resp)
-            .await
-            .map_err(|e| format!("read from {addr} failed: {e}"))?;
-        if resp.len() as u64 > MAX_PEER_RESP_BYTES {
-            return Err(format!(
-                "peer {addr} response exceeded {MAX_PEER_RESP_BYTES} bytes"
-            ));
-        }
-
-        let header_end = resp
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .ok_or_else(|| format!("malformed HTTP response from {addr}"))?;
-        let head = std::str::from_utf8(&resp[..header_end])
-            .map_err(|e| format!("invalid header utf8 from {addr}: {e}"))?;
-        let status_line = head.lines().next().unwrap_or("");
-        let status_code = status_line
-            .split_whitespace()
-            .nth(1)
-            .and_then(|s| s.parse::<u16>().ok())
-            .unwrap_or(0);
-        let is_chunked = head.lines().any(|l| {
-            let lower = l.to_ascii_lowercase();
-            lower.starts_with("transfer-encoding:") && lower.contains("chunked")
-        });
-
-        let raw_body = &resp[header_end + 4..];
-        let body = if is_chunked {
-            decode_chunked_body(raw_body)?
+            .map_err(|e| format!("connect {peer} failed: {e}"))?;
+        let response = if peer.tls {
+            let tls = async {
+                let connector = TlsConnector::from(tls_config()?);
+                connector.connect(peer.server_name()?, tcp).await
+            };
+            let tls = tls
+                .await
+                .map_err(|e| format!("TLS with {peer} failed: {e}"))?;
+            exchange(tls, &req).await
         } else {
-            raw_body.to_vec()
+            exchange(tcp, &req).await
         };
-
-        if status_code != 200 {
+        let Response { status, body } = response.map_err(|e| format!("peer {peer}: {e}"))?;
+        if status != 200 {
             let msg = String::from_utf8_lossy(&body);
-            return Err(format!("peer {addr} returned HTTP {status_code}: {msg}"));
+            return Err(format!("peer {peer} returned HTTP {status}: {msg}"));
         }
+        serde_json::from_slice(&body).map_err(|e| format!("invalid JSON from {peer}: {e}"))
+    };
+    tokio::time::timeout(timeout, answer)
+        .await
+        .unwrap_or_else(|_| {
+            let ms = timeout.as_millis();
+            Err(format!("peer {peer} timed out after {ms} ms"))
+        })
+}
 
-        serde_json::from_slice::<PeerQueryResponse>(&body)
-            .map_err(|e| format!("invalid JSON from {addr}: {e}"))
-    })
-    .await
-    .map_err(|_| {
-        format!(
-            "peer {peer_addr} timed out after {} ms",
-            timeout.as_millis()
-        )
-    })?
+async fn exchange(
+    mut stream: impl AsyncRead + AsyncWrite + Unpin,
+    request: &str,
+) -> io::Result<Response> {
+    const MAX_PEER_RESP_BYTES: u64 = 64 * 1024 * 1024;
+    stream.write_all(request.as_bytes()).await?;
+    stream.flush().await?;
+    let mut raw = Vec::with_capacity(4096);
+    let mut limited = stream.take(MAX_PEER_RESP_BYTES + 1);
+    let closed_cleanly = check_end(limited.read_to_end(&mut raw).await.map(|_| ()))?;
+    if raw.len() as u64 > MAX_PEER_RESP_BYTES {
+        return Err(io::Error::other(format!(
+            "the response is over {MAX_PEER_RESP_BYTES} bytes"
+        )));
+    }
+    Response::parse(&raw, closed_cleanly)
 }
 
 /// Deterministically merges local + peer `QueryOutput` results.

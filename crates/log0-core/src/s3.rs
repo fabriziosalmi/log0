@@ -2,16 +2,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::fs;
-use std::io::{ErrorKind, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::http::{self, Endpoint, Response};
 use crate::segment::{SegmentError, SegmentManifest};
 use crate::store::{MaintenanceLock, dir_name, list_segment_dirs, sync_dir, write_atomic};
 
@@ -69,11 +69,11 @@ pub(crate) fn delete_remote_data(seg_dir: &Path) -> Result<(), SegmentError> {
     };
     let raw = fs::read(pointer)?;
     let pointer: RemoteSegmentPointer = serde_json::from_slice(&raw)?;
-    let host_port = parse_http_host_port(&pointer.endpoint)?;
+    let endpoint = parse_endpoint(&pointer.endpoint)?;
     let creds = S3Credentials::from_env()?;
     let path = pointer.uri_path();
     s3_http_request(
-        &host_port,
+        &endpoint,
         &pointer.region,
         &creds,
         "DELETE",
@@ -88,6 +88,8 @@ pub(crate) fn delete_remote_data(seg_dir: &Path) -> Result<(), SegmentError> {
 pub struct S3Credentials {
     pub access_key_id: String,
     pub secret_access_key: String,
+    /// Part of temporary credentials.
+    pub session_token: Option<String>,
 }
 
 impl std::fmt::Debug for S3Credentials {
@@ -95,6 +97,10 @@ impl std::fmt::Debug for S3Credentials {
         f.debug_struct("S3Credentials")
             .field("access_key_id", &self.access_key_id)
             .field("secret_access_key", &"[REDACTED]")
+            .field(
+                "session_token",
+                &self.session_token.as_ref().map(|_| "[REDACTED]"),
+            )
             .finish()
     }
 }
@@ -116,9 +122,17 @@ impl S3Credentials {
                         .into(),
                 )
             })?;
+        // The token of other credentials would make these invalid.
+        let own = std::env::var_os("LOG0_S3_ACCESS_KEY_ID").is_some();
+        let session_token = match own {
+            true => std::env::var("LOG0_S3_SESSION_TOKEN"),
+            false => std::env::var("AWS_SESSION_TOKEN"),
+        };
+        let session_token = session_token.ok().filter(|t| !t.is_empty());
         Ok(Self {
             access_key_id,
             secret_access_key,
+            session_token,
         })
     }
 }
@@ -127,17 +141,17 @@ impl S3Credentials {
 #[derive(Debug)]
 pub struct S3ObjectHandle {
     pub pointer: RemoteSegmentPointer,
-    pub host_port: String,
+    endpoint: Endpoint,
     pub range_requests: AtomicU64,
     pub range_bytes: AtomicU64,
 }
 
 impl S3ObjectHandle {
     pub fn new(pointer: RemoteSegmentPointer) -> Result<Self, SegmentError> {
-        let host_port = parse_http_host_port(&pointer.endpoint)?;
+        let endpoint = parse_endpoint(&pointer.endpoint)?;
         Ok(Self {
             pointer,
-            host_port,
+            endpoint,
             range_requests: AtomicU64::new(0),
             range_bytes: AtomicU64::new(0),
         })
@@ -154,7 +168,7 @@ impl S3ObjectHandle {
         let creds = S3Credentials::from_env()?;
         let range_hdr = format!("bytes={start}-{end_inclusive}");
         let body = s3_http_request(
-            &self.host_port,
+            &self.endpoint,
             &self.pointer.region,
             &creds,
             "GET",
@@ -194,7 +208,7 @@ pub fn archive_segments_to_s3(
     keep_recent_local: usize,
 ) -> Result<ArchiveReport, SegmentError> {
     let creds = S3Credentials::from_env()?;
-    let host_port = parse_http_host_port(endpoint)?;
+    let server = parse_endpoint(endpoint)?;
 
     let _lock = MaintenanceLock::acquire(db_dir)?;
 
@@ -243,7 +257,7 @@ pub fn archive_segments_to_s3(
 
         // 2. Upload data.l0b with SigV4 content SHA-256 verification.
         let path = pointer.uri_path();
-        s3_http_request(&host_port, region, &creds, "PUT", &path, None, &payload)?;
+        s3_http_request(&server, region, &creds, "PUT", &path, None, &payload)?;
 
         // 3. The object is complete: refer to it.
         fs::rename(&uploading_path, &remote_path)?;
@@ -264,25 +278,8 @@ pub fn archive_segments_to_s3(
     })
 }
 
-fn parse_http_host_port(endpoint: &str) -> Result<String, SegmentError> {
-    let trimmed = endpoint.trim().trim_end_matches('/');
-    if trimmed.starts_with("https://") {
-        return Err(SegmentError::Invalid(
-            "HTTPS S3 endpoints are not yet enabled in the zero-TLS minimal client; use http:// or a local TLS tunnel"
-                .into(),
-        ));
-    }
-    let rest = trimmed.strip_prefix("http://").unwrap_or(trimmed);
-    if rest.is_empty() || rest.contains('/') {
-        return Err(SegmentError::Invalid(format!(
-            "invalid S3 endpoint '{endpoint}' (expected http://host:port)"
-        )));
-    }
-    if rest.contains(':') {
-        Ok(rest.to_string())
-    } else {
-        Ok(format!("{rest}:80"))
-    }
+fn parse_endpoint(endpoint: &str) -> Result<Endpoint, SegmentError> {
+    Endpoint::parse(endpoint, 80).map_err(|e| SegmentError::Invalid(format!("S3: {e}")))
 }
 
 fn hex_lower(bytes: &[u8]) -> String {
@@ -336,53 +333,10 @@ fn utc_amz_timestamps() -> (String, String) {
     (date_stamp, amz_date)
 }
 
-fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, SegmentError> {
-    let mut out = Vec::with_capacity(raw.len());
-    let mut pos = 0usize;
-    while pos < raw.len() {
-        let rel = raw[pos..]
-            .windows(2)
-            .position(|w| w == b"\r\n")
-            .ok_or_else(|| SegmentError::Invalid("malformed chunked S3 response".into()))?;
-        let line = std::str::from_utf8(&raw[pos..pos + rel])
-            .map_err(|e| SegmentError::Invalid(format!("invalid chunk utf8: {e}")))?;
-        let hex = line.split(';').next().unwrap_or("").trim();
-        let len = usize::from_str_radix(hex, 16)
-            .map_err(|e| SegmentError::Invalid(format!("invalid chunk size '{hex}': {e}")))?;
-        pos += rel + 2;
-        if len == 0 {
-            break;
-        }
-        let end = pos
-            .checked_add(len)
-            .ok_or_else(|| SegmentError::Invalid("chunked S3 length overflow".into()))?;
-        let slice = raw
-            .get(pos..end)
-            .ok_or_else(|| SegmentError::Invalid("truncated chunked S3 body".into()))?;
-        out.extend_from_slice(slice);
-        pos = end;
-        if pos.checked_add(2).is_some_and(|e| e <= raw.len()) && &raw[pos..pos + 2] == b"\r\n" {
-            pos += 2;
-        }
-    }
-    Ok(out)
-}
-
-fn connect(host_port: &str) -> std::io::Result<TcpStream> {
-    let mut last = ErrorKind::AddrNotAvailable.into();
-    for addr in host_port.to_socket_addrs()? {
-        match TcpStream::connect_timeout(&addr, Duration::from_secs(10)) {
-            Ok(stream) => return Ok(stream),
-            Err(e) => last = e,
-        }
-    }
-    Err(last)
-}
-
 /// Fails with `SegmentError::Io` if there was no answer at all: the next request would not get one
 /// either.
 fn s3_http_request(
-    host_port: &str,
+    endpoint: &Endpoint,
     region: &str,
     creds: &S3Credentials,
     method: &str,
@@ -390,26 +344,23 @@ fn s3_http_request(
     range_header: Option<&str>,
     body: &[u8],
 ) -> Result<Vec<u8>, SegmentError> {
+    let host = endpoint.host_header();
     let (date_stamp, amz_date) = utc_amz_timestamps();
     let payload_hash = sha256_hex(body);
 
-    let (canonical_headers, signed_headers, extra_hdr) = if let Some(rng) = range_header {
-        (
-            format!(
-                "host:{host_port}\nrange:{rng}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n"
-            ),
-            "host;range;x-amz-content-sha256;x-amz-date",
-            format!("Range: {rng}\r\n"),
-        )
-    } else {
-        (
-            format!(
-                "host:{host_port}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n"
-            ),
-            "host;x-amz-content-sha256;x-amz-date",
-            String::new(),
-        )
-    };
+    // In alphabetical order, as the signature requires.
+    let mut headers = vec![("host", host.as_str())];
+    headers.extend(range_header.map(|range| ("range", range)));
+    headers.push(("x-amz-content-sha256", &payload_hash));
+    headers.push(("x-amz-date", &amz_date));
+    let token = creds.session_token.as_deref();
+    headers.extend(token.map(|token| ("x-amz-security-token", token)));
+    let canonical_headers: String = headers.iter().map(|(k, v)| format!("{k}:{v}\n")).collect();
+    let signed_headers = headers
+        .iter()
+        .map(|(k, _)| *k)
+        .collect::<Vec<_>>()
+        .join(";");
 
     let canonical_request =
         format!("{method}\n{uri_path}\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}");
@@ -433,69 +384,33 @@ fn s3_http_request(
         creds.access_key_id, credential_scope, signed_headers, signature
     );
 
+    let sent_headers: String = headers
+        .iter()
+        .map(|(k, v)| format!("{k}: {v}\r\n"))
+        .collect();
     let req_head = format!(
-        "{method} {uri_path} HTTP/1.1\r\nHost: {host_port}\r\n{extra_hdr}x-amz-content-sha256: {payload_hash}\r\nx-amz-date: {amz_date}\r\nAuthorization: {authorization}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "{method} {uri_path} HTTP/1.1\r\n{sent_headers}Authorization: {authorization}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
 
-    let mut stream = connect(host_port).map_err(|e| {
-        std::io::Error::new(e.kind(), format!("S3 connect {host_port} failed: {e}"))
-    })?;
-    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(60)))?;
-    stream.write_all(req_head.as_bytes())?;
-    if !body.is_empty() {
-        stream.write_all(body)?;
-    }
-    stream.flush()?;
-
     const MAX_S3_RESP_BYTES: u64 = 128 * 1024 * 1024 + 65_536;
-    let mut resp = Vec::with_capacity(4096);
-    stream.take(MAX_S3_RESP_BYTES + 1).read_to_end(&mut resp)?;
-    if resp.len() as u64 > MAX_S3_RESP_BYTES {
-        return Err(SegmentError::Invalid(
-            "S3 response exceeded maximum allowed size".into(),
-        ));
-    }
+    let Response { status, body } = http::request(endpoint, &req_head, body, MAX_S3_RESP_BYTES)
+        .map_err(|e| {
+            let message = format!("S3: {e}");
+            match e.kind() {
+                ErrorKind::InvalidData => SegmentError::Invalid(message),
+                kind => std::io::Error::new(kind, message).into(),
+            }
+        })?;
 
-    if resp.is_empty() {
-        let message = format!("S3 host {host_port} closed the connection without an answer");
-        return Err(std::io::Error::new(ErrorKind::UnexpectedEof, message).into());
-    }
-    let header_end = resp
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| SegmentError::Invalid(format!("malformed S3 response from {host_port}")))?;
-    let head = std::str::from_utf8(&resp[..header_end])
-        .map_err(|e| SegmentError::Invalid(format!("invalid S3 response header utf8: {e}")))?;
-    let status_code = head
-        .lines()
-        .next()
-        .unwrap_or("")
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(0);
-    let is_chunked = head.lines().any(|l| {
-        let lower = l.to_ascii_lowercase();
-        lower.starts_with("transfer-encoding:") && lower.contains("chunked")
-    });
-
-    let raw_body = &resp[header_end + 4..];
-    let resp_body = if is_chunked {
-        decode_chunked_body(raw_body)?
-    } else {
-        raw_body.to_vec()
-    };
-
-    let deleted = method == "DELETE" && matches!(status_code, 204 | 404);
-    if !matches!(status_code, 200 | 206) && !deleted {
-        let msg = String::from_utf8_lossy(&resp_body);
+    let deleted = method == "DELETE" && matches!(status, 204 | 404);
+    if !matches!(status, 200 | 206) && !deleted {
+        let msg = String::from_utf8_lossy(&body);
         return Err(SegmentError::Invalid(format!(
-            "S3 {method} {uri_path} failed with HTTP {status_code}: {msg}"
+            "S3 {method} {uri_path} failed with HTTP {status}: {msg}"
         )));
     }
-    Ok(resp_body)
+    Ok(body)
 }
 
 #[cfg(test)]
@@ -506,16 +421,17 @@ mod tests {
     #[test]
     fn unreachable_host_is_an_io_error() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let host = listener.local_addr().unwrap().to_string();
+        let host = parse_endpoint(&listener.local_addr().unwrap().to_string()).unwrap();
         drop(listener);
         let creds = S3Credentials {
             access_key_id: "id".into(),
             secret_access_key: "secret".into(),
+            session_token: None,
         };
         let result = s3_http_request(&host, "r", &creds, "DELETE", "/b/k", None, &[]);
         let Err(SegmentError::Io(e)) = result else {
             panic!("{result:?}")
         };
-        assert!(e.to_string().starts_with("S3 connect"));
+        assert!(e.to_string().starts_with("S3: connect"));
     }
 }

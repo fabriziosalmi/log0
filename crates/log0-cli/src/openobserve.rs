@@ -1,14 +1,13 @@
 // SPDX-FileCopyrightText: 2026 Fabrizio Salmi <https://github.com/fabriziosalmi>
 // SPDX-License-Identifier: Apache-2.0
 
-use std::io::{Read, Write};
-use std::net::TcpStream;
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use base64::prelude::{BASE64_STANDARD, Engine as _};
+use log0_core::http::{self, Response};
 use log0_core::time::parse_rfc3339_ns;
-use log0_core::{Database, parse_query, split_pipeline};
+use log0_core::{Database, Endpoint, parse_query, split_pipeline};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -19,27 +18,6 @@ pub struct OpenObserveExportReport {
     pub compressed_bytes_sent: u64,
     pub raw_bytes_sent: u64,
     pub elapsed_ms: f64,
-}
-
-fn parse_http_host_port(url: &str) -> Result<String, String> {
-    let trimmed = url.trim().trim_end_matches('/');
-    if trimmed.starts_with("https://") {
-        return Err(
-            "HTTPS OpenObserve endpoints are not yet enabled in the minimal HTTP client; use http:// or a local TLS tunnel"
-                .into(),
-        );
-    }
-    let rest = trimmed.strip_prefix("http://").unwrap_or(trimmed);
-    if rest.is_empty() || rest.contains('/') {
-        return Err(format!(
-            "invalid OpenObserve URL '{url}' (expected http://host:port)"
-        ));
-    }
-    if rest.contains(':') {
-        Ok(rest.to_string())
-    } else {
-        Ok(format!("{rest}:5080"))
-    }
 }
 
 fn resolve_openobserve_basic_auth() -> Result<String, String> {
@@ -59,7 +37,7 @@ fn resolve_openobserve_basic_auth() -> Result<String, String> {
 }
 
 fn post_openobserve_multi_zstd(
-    host_port: &str,
+    endpoint: &Endpoint,
     org: &str,
     stream_name: &str,
     auth_header: &str,
@@ -73,49 +51,19 @@ fn post_openobserve_multi_zstd(
         stream_name.trim_matches('/')
     );
     let req_head = format!(
-        "POST {path} HTTP/1.1\r\nHost: {host_port}\r\nAuthorization: {auth_header}\r\nContent-Type: application/x-ndjson\r\nContent-Encoding: zstd\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "POST {path} HTTP/1.1\r\nHost: {}\r\nAuthorization: {auth_header}\r\nContent-Type: application/x-ndjson\r\nContent-Encoding: zstd\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        endpoint.host_header(),
         compressed.len()
     );
 
-    let mut conn = TcpStream::connect(host_port)
-        .map_err(|e| format!("connect OpenObserve {host_port} failed: {e}"))?;
-    conn.set_read_timeout(Some(Duration::from_secs(30)))
-        .map_err(|e| e.to_string())?;
-    conn.set_write_timeout(Some(Duration::from_secs(60)))
-        .map_err(|e| e.to_string())?;
-    conn.write_all(req_head.as_bytes())
-        .map_err(|e| format!("write headers failed: {e}"))?;
-    conn.write_all(&compressed)
-        .map_err(|e| format!("write body failed: {e}"))?;
-    conn.flush().map_err(|e| format!("flush failed: {e}"))?;
-
     const MAX_OO_RESP_BYTES: u64 = 1024 * 1024;
-    let mut resp = Vec::with_capacity(1024);
-    conn.take(MAX_OO_RESP_BYTES + 1)
-        .read_to_end(&mut resp)
-        .map_err(|e| format!("read response failed: {e}"))?;
-    if resp.len() as u64 > MAX_OO_RESP_BYTES {
-        return Err("OpenObserve response exceeded 1 MiB limit".into());
-    }
-
-    let header_end = resp
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| format!("malformed HTTP response from {host_port}"))?;
-    let head = std::str::from_utf8(&resp[..header_end])
-        .map_err(|e| format!("invalid response header utf8: {e}"))?;
-    let status_code = head
-        .lines()
-        .next()
-        .unwrap_or("")
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(0);
-    if status_code != 200 {
-        let body = String::from_utf8_lossy(&resp[header_end + 4..]);
+    let Response { status, body } =
+        http::request(endpoint, &req_head, &compressed, MAX_OO_RESP_BYTES)
+            .map_err(|e| format!("OpenObserve: {e}"))?;
+    if status != 200 {
+        let body = String::from_utf8_lossy(&body);
         return Err(format!(
-            "OpenObserve POST {path} returned HTTP {status_code}: {body}"
+            "OpenObserve POST {path} returned HTTP {status}: {body}"
         ));
     }
     Ok(compressed.len())
@@ -132,7 +80,7 @@ pub fn export_to_openobserve(
     batch_rows: usize,
 ) -> Result<OpenObserveExportReport, Box<dyn std::error::Error>> {
     let t0 = Instant::now();
-    let host_port = parse_http_host_port(openobserve_url)?;
+    let endpoint = Endpoint::parse(openobserve_url, 5080)?;
     let auth_header = resolve_openobserve_basic_auth()?;
     let db = Database::open(db_dir)?;
     if let Some((dir, e)) = db.unreadable.first() {
@@ -155,7 +103,7 @@ pub fn export_to_openobserve(
         if *cnt == 0 {
             return Ok(());
         }
-        let cbytes = post_openobserve_multi_zstd(&host_port, org, stream_name, &auth_header, buf)?;
+        let cbytes = post_openobserve_multi_zstd(&endpoint, org, stream_name, &auth_header, buf)?;
         raw_bytes_sent += buf.len() as u64;
         compressed_bytes_sent += cbytes as u64;
         batches_sent += 1;

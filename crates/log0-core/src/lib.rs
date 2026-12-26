@@ -5,6 +5,7 @@ mod column;
 pub mod encoding;
 mod exec;
 pub mod fast_json;
+pub mod http;
 pub mod ingest;
 pub mod lifecycle;
 pub mod ql;
@@ -20,6 +21,7 @@ pub mod wal;
 
 pub use exec::{Estimate, LINE_FIELD, LINE_FIELDS, row_line};
 pub use fast_json::{MAX_ROW_BYTES, ParsedRow};
+pub use http::Endpoint;
 pub use ingest::{IngestConfig, IngestStats, Ingestor, ingest_ndjson, ingest_ndjson_reader};
 pub use lifecycle::{
     CompactReport, DEFAULT_MAX_SPAN_NS, InspectReport, PruneReport, SegmentInfo, compact_segments,

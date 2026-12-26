@@ -11,6 +11,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use rustls::crypto::aws_lc_rs::default_provider;
+use rustls::pki_types::PrivateKeyDer;
+use rustls::{ServerConfig, ServerConnection, StreamOwned};
+
 use log0_core::{
     Database, IngestConfig, QueryOptions, QueryOutput, archive_segments_to_s3, compact_segments,
     empty_trash, ingest_ndjson_reader, lock_for_serving, prune_before,
@@ -24,6 +28,9 @@ const DOWN: usize = 2;
 /// Reads the request, then closes the connection.
 const NO_RESPONSE: usize = 3;
 
+trait Stream: Read + Write {}
+impl<T: Read + Write> Stream for T {}
+
 #[derive(Default)]
 struct FakeS3 {
     objects: Mutex<BTreeMap<String, Vec<u8>>>,
@@ -32,9 +39,13 @@ struct FakeS3 {
 }
 
 impl FakeS3 {
-    fn start() -> (Arc<Self>, String) {
+    /// With `tls`, for the name `localhost`.
+    fn start(tls: Option<Arc<ServerConfig>>) -> (Arc<Self>, String) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let endpoint = match (listener.local_addr().unwrap(), &tls) {
+            (addr, None) => format!("http://{addr}"),
+            (addr, Some(_)) => format!("https://localhost:{}", addr.port()),
+        };
         let s3 = Arc::new(Self::default());
         let server = s3.clone();
         std::thread::spawn(move || {
@@ -44,16 +55,25 @@ impl FakeS3 {
                 if mode == DOWN {
                     continue;
                 }
-                let mut stream = stream.unwrap();
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let stream: Box<dyn Stream> = match &tls {
+                    None => Box::new(stream.unwrap()),
+                    Some(config) => {
+                        let tls = ServerConnection::new(config.clone()).unwrap();
+                        Box::new(StreamOwned::new(tls, stream.unwrap()))
+                    }
+                };
+                let mut reader = BufReader::new(stream);
                 let mut head = Vec::new();
                 loop {
                     let mut line = String::new();
-                    reader.read_line(&mut line).unwrap();
-                    if line.trim().is_empty() {
+                    // Fails if the client does not trust the certificate.
+                    if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
                         break;
                     }
                     head.push(line.trim().to_ascii_lowercase());
+                }
+                if head.is_empty() {
+                    continue;
                 }
                 let header = |name: &str| head.iter().find_map(|l| l.strip_prefix(name));
                 let len = header("content-length: ").map_or(0, |v| v.parse().unwrap());
@@ -85,6 +105,7 @@ impl FakeS3 {
                 if mode == LOSE_RESPONSE {
                     continue;
                 }
+                let mut stream = reader.into_inner();
                 let status = if method == "get" { 206 } else { 200 };
                 let head = format!(
                     "HTTP/1.1 {status} OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -92,6 +113,7 @@ impl FakeS3 {
                 );
                 stream.write_all(head.as_bytes()).unwrap();
                 stream.write_all(&content).unwrap();
+                stream.flush().unwrap();
             }
         });
         (s3, endpoint)
@@ -153,7 +175,8 @@ fn objects_go_away_with_their_segments() {
         std::env::set_var("LOG0_S3_ACCESS_KEY_ID", "id");
         std::env::set_var("LOG0_S3_SECRET_ACCESS_KEY", "secret");
     }
-    let (s3, endpoint) = FakeS3::start();
+    archive_over_https();
+    let (s3, endpoint) = FakeS3::start(None);
     let archive = |db: &Path| archive_segments_to_s3(db, &endpoint, "r", "b", "p", 0);
     let compact = |db: &Path| compact_segments(db, 1000, i64::MAX, &IngestConfig::default());
 
@@ -212,4 +235,37 @@ fn objects_go_away_with_their_segments() {
     std::fs::rename(&trash, db.0.join("tmp_trash_1_2_3")).unwrap();
     assert_eq!((empty_trash(&db.0).unwrap().left, s3.count()), (0, 0));
     drop(serving);
+}
+
+fn archive_over_https() {
+    let key = rcgen::generate_simple_self_signed(["localhost".to_string()]).unwrap();
+    let db = TestDb::new("https", 2);
+    let certificates = db.0.with_extension("pem");
+    std::fs::write(&certificates, key.cert.pem()).unwrap();
+    // Safety: see the caller.
+    unsafe {
+        std::env::remove_var("SSL_CERT_DIR");
+        std::env::set_var("SSL_CERT_FILE", &certificates);
+    }
+    let private_key = PrivateKeyDer::Pkcs8(key.signing_key.serialize_der().into());
+    let config = ServerConfig::builder_with_provider(Arc::new(default_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![key.cert.der().clone()], private_key)
+        .unwrap();
+    let (s3, endpoint) = FakeS3::start(Some(Arc::new(config)));
+    // The certificate is for another name.
+    let wrong = endpoint.replace("localhost", "127.0.0.1");
+    let result = archive_segments_to_s3(&db.0, &wrong, "r", "b", "p", 0);
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("TLS with https://127.0.0.1"), "{error}");
+    assert_eq!((s3.count(), db.count()), (0, 2));
+
+    archive_segments_to_s3(&db.0, &endpoint, "r", "b", "p", 0).unwrap();
+    assert!(db.files("data.l0b").is_empty());
+    assert_eq!((s3.count(), db.count()), (2, 2));
+    let rep = prune_before(&db.0, i64::MAX).unwrap();
+    assert_eq!((rep.s3_deletes_pending, s3.count()), (0, 0));
+    std::fs::remove_file(certificates).unwrap();
 }
